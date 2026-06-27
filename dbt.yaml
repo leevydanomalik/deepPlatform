@@ -221,6 +221,98 @@ data:
         (relieving_date is null) as is_active,
         date_diff('day', date(from_iso8601_timestamp(hire_date)), coalesce(date(from_iso8601_timestamp(relieving_date)), current_date)) as tenure_days
     from {{ source('deephr', 'employees') }}
+  deephr__stg_attendance.sql: |
+    select
+        id            as attendance_id,
+        employee_id,
+        date(from_iso8601_timestamp(date)) as attendance_date,
+        status,
+        cast(worked_minutes as double)      as worked_minutes,
+        cast(late_minutes as double)        as late_minutes,
+        cast(ot_minutes as double)          as ot_minutes,
+        cast(undertime_minutes as double)   as undertime_minutes,
+        cast(early_leave_minutes as double) as early_leave_minutes,
+        (cast(late_minutes as double) > 0)  as is_late
+    from {{ source('deephr', 'attendance') }}
+  deephr__stg_salary_slips.sql: |
+    select
+        id            as salary_slip_id,
+        employee_id,
+        date(from_iso8601_timestamp(start_date)) as start_date,
+        date(from_iso8601_timestamp(end_date))   as end_date,
+        cast(total_earnings as double)   as total_earnings,
+        cast(total_deductions as double) as total_deductions,
+        cast(net_pay as double)          as net_pay,
+        status,
+        currency
+    from {{ source('deephr', 'salary_slips') }}
+  deephr__stg_salary_slip_earnings.sql: |
+    select
+        id            as earning_id,
+        salary_slip_id,
+        component_name,
+        cast(amount as double)     as amount,
+        cast(ytd_amount as double) as ytd_amount
+    from {{ source('deephr', 'salary_slip_earnings') }}
+  deephr__stg_job_applicants.sql: |
+    select
+        id            as applicant_id,
+        applicant_name,
+        job_opening_id,
+        source,
+        status,
+        cast(rating as double) as rating,
+        stage_id
+    from {{ source('deephr', 'job_applicants') }}
+  deephr__stg_interviews.sql: |
+    select
+        id            as interview_id,
+        job_applicant_id,
+        job_opening_id,
+        status,
+        date(from_iso8601_timestamp(scheduled_on)) as scheduled_on
+    from {{ source('deephr', 'interviews') }}
+  deephr__stg_okr_objectives.sql: |
+    select
+        id            as objective_id,
+        title,
+        level,
+        owner_employee_id,
+        department,
+        status,
+        cast(progress_pct as double)             as progress_pct,
+        date(from_iso8601_timestamp(start_date)) as start_date,
+        date(from_iso8601_timestamp(end_date))   as end_date
+    from {{ source('deephr', 'okr_objectives') }}
+  deephr__stg_okr_key_results.sql: |
+    select
+        id            as key_result_id,
+        objective_id,
+        title,
+        cast(progress_pct as double) as progress_pct,
+        status,
+        cast(weight_pct as double)   as weight_pct
+    from {{ source('deephr', 'okr_key_results') }}
+  deephr__stg_engagement_responses.sql: |
+    select
+        id            as response_id,
+        survey_id,
+        employee_id,
+        date(from_iso8601_timestamp(submitted_at)) as submitted_at,
+        cast(overall_sentiment as double) as overall_sentiment,
+        enps_bucket
+    from {{ source('deephr', 'engagement_responses') }}
+  deephr__stg_training_results.sql: |
+    select
+        id            as training_result_id,
+        training_event_id,
+        employee_id,
+        cast(hours as double)         as hours,
+        cast(pre_score as double)     as pre_score,
+        cast(post_score as double)    as post_score,
+        cast(passing_score as double) as passing_score,
+        passed
+    from {{ source('deephr', 'training_results') }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -254,6 +346,15 @@ spec:
               mkdir -p /project/macros /project/models/deephr
               cp /seed/generate_schema_name.sql /project/macros/generate_schema_name.sql
               cp /seed/deephr__stg_employees.sql /project/models/deephr/stg_employees.sql
+              cp /seed/deephr__stg_attendance.sql /project/models/deephr/stg_attendance.sql
+              cp /seed/deephr__stg_salary_slips.sql /project/models/deephr/stg_salary_slips.sql
+              cp /seed/deephr__stg_salary_slip_earnings.sql /project/models/deephr/stg_salary_slip_earnings.sql
+              cp /seed/deephr__stg_job_applicants.sql /project/models/deephr/stg_job_applicants.sql
+              cp /seed/deephr__stg_interviews.sql /project/models/deephr/stg_interviews.sql
+              cp /seed/deephr__stg_okr_objectives.sql /project/models/deephr/stg_okr_objectives.sql
+              cp /seed/deephr__stg_okr_key_results.sql /project/models/deephr/stg_okr_key_results.sql
+              cp /seed/deephr__stg_engagement_responses.sql /project/models/deephr/stg_engagement_responses.sql
+              cp /seed/deephr__stg_training_results.sql /project/models/deephr/stg_training_results.sql
               cp /seed/dbt_project.yml /project/dbt_project.yml
               cp /seed/profiles.yml    /project/profiles.yml
               cp /seed/sources.yml     /project/models/sources.yml
