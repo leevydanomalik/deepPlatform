@@ -420,6 +420,66 @@ data:
         s.must_have_total
     from {{ ref('stg_job_applicants') }} a
     left join {{ source('deephr', 'applicant_ai_scores') }} s on s.applicant_id = a.applicant_id
+  deephr__mart_okr_progress.sql: |
+    with kr as (
+        select objective_id,
+               count(*)            as key_results,
+               avg(progress_pct)   as avg_kr_progress,
+               sum(progress_pct * weight_pct) / nullif(sum(weight_pct), 0) as weighted_kr_progress
+        from {{ ref('stg_okr_key_results') }}
+        group by 1
+    )
+    select
+        o.objective_id,
+        o.title,
+        o.level,
+        o.owner_employee_id,
+        o.department,
+        o.status,
+        o.progress_pct,
+        coalesce(kr.key_results, 0) as key_results,
+        kr.avg_kr_progress,
+        kr.weighted_kr_progress
+    from {{ ref('stg_okr_objectives') }} o
+    left join kr on kr.objective_id = o.objective_id
+  deephr__mart_engagement_summary.sql: |
+    select
+        s.id    as survey_id,
+        s.title,
+        s.type,
+        s.status,
+        count(r.response_id)                                   as responses,
+        avg(r.overall_sentiment)                              as avg_sentiment,
+        count(*) filter (where lower(r.enps_bucket) = 'promoter')  as promoters,
+        count(*) filter (where lower(r.enps_bucket) = 'passive')   as passives,
+        count(*) filter (where lower(r.enps_bucket) = 'detractor') as detractors
+    from {{ source('deephr', 'engagement_surveys') }} s
+    left join {{ ref('stg_engagement_responses') }} r on r.survey_id = s.id
+    group by 1, 2, 3, 4
+  deephr__mart_training_outcomes.sql: |
+    with res as (
+        select training_event_id,
+               count(*)                    as attendees,
+               avg(pre_score)              as avg_pre_score,
+               avg(post_score)             as avg_post_score,
+               count(*) filter (where passed) as passed_count
+        from {{ ref('stg_training_results') }}
+        group by 1
+    )
+    select
+        e.id          as training_event_id,
+        e.event_name,
+        e.event_type,
+        e.status,
+        coalesce(res.attendees, 0)  as attendees,
+        res.avg_pre_score,
+        res.avg_post_score,
+        case when res.attendees > 0
+             then cast(res.passed_count as double) / res.attendees
+             else null end          as pass_rate,
+        cast(res.attendees as double) * cast(e.cost_per_seat as double) as total_cost
+    from {{ source('deephr', 'training_events') }} e
+    left join res on res.training_event_id = e.id
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -468,6 +528,9 @@ spec:
               cp /seed/deephr__mart_salary_component_breakdown.sql /project/models/deephr/mart_salary_component_breakdown.sql
               cp /seed/deephr__mart_recruiting_funnel.sql /project/models/deephr/mart_recruiting_funnel.sql
               cp /seed/deephr__mart_applicant_scorecard.sql /project/models/deephr/mart_applicant_scorecard.sql
+              cp /seed/deephr__mart_okr_progress.sql /project/models/deephr/mart_okr_progress.sql
+              cp /seed/deephr__mart_engagement_summary.sql /project/models/deephr/mart_engagement_summary.sql
+              cp /seed/deephr__mart_training_outcomes.sql /project/models/deephr/mart_training_outcomes.sql
               cp /seed/dbt_project.yml /project/dbt_project.yml
               cp /seed/profiles.yml    /project/profiles.yml
               cp /seed/sources.yml     /project/models/sources.yml
