@@ -131,6 +131,12 @@ data:
         buffers = defaultdict(list)
         keys = {}
 
+        def norm(stream):
+            # Singer stream id is "<schema>-<table>"; produce a clean Iceberg table name:
+            # strip a leading "public-" schema prefix and turn any hyphens into underscores.
+            s = stream[len("public-"):] if stream.startswith("public-") else stream
+            return s.replace("-", "_")
+
         def dedupe(tbl, jc):
             cols = {c: tbl.column(c).to_pylist() for c in jc}
             keep = {}
@@ -143,7 +149,7 @@ data:
             if not recs:
                 return
             tbl = pa.Table.from_pylist(recs)
-            full = ns + "." + stream
+            full = ns + "." + norm(stream)
             jc = keys.get(stream) or []
             try:
                 it = catalog.load_table(full)
