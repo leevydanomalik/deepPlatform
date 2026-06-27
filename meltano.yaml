@@ -37,6 +37,18 @@ data:
               - entity: customers
                 path: /project/data/customers.csv
                 keys: [id]
+        - name: tap-postgres
+          variant: meltanolabs
+          pip_url: git+https://github.com/MeltanoLabs/tap-postgres.git
+          config:
+            host: 192.168.100.205
+            port: 5432
+            user: postgres
+            database: deephr
+            filter_schemas: [public]
+            default_replication_method: FULL_TABLE
+          select:
+            - "public-*.*"
       loaders:
         - name: target-iceberg
           namespace: target_iceberg
@@ -48,6 +60,10 @@ data:
             namespace: raw
             # catalog_uri, s3_access_key, s3_secret_key are supplied as TARGET_ICEBERG_*
             # env vars from the lakehouse-creds Secret (envFrom on the container below).
+        - name: target-iceberg-deephr
+          inherit_from: target-iceberg
+          config:
+            namespace: deephr
   customers.csv: |
     id,name,country,signup_date
     1,Acme,US,2025-01-15
@@ -215,6 +231,8 @@ spec:
           envFrom:
             - secretRef:
                 name: lakehouse-creds
+            - secretRef:
+                name: deephr-creds
           env:
             - { name: MELTANO_PROJECT_ROOT, value: /project }
             - { name: PIP_DISABLE_PIP_VERSION_CHECK, value: "1" }
