@@ -1,0 +1,32 @@
+flowchart LR
+  subgraph ING[Ingestion]
+    MEL[Meltano ELT]
+  end
+  subgraph STO[Storage]
+    MINIO[(MinIO / Iceberg)]
+    PG[(PostgreSQL 17 host)]
+  end
+  subgraph QRY[Query]
+    TRINO[Trino<br/>iceberg + tpch]
+  end
+  subgraph TRF[Transform]
+    DBT[dbt-trino<br/>stg + marts]
+  end
+  subgraph SRV[Serving & Governance]
+    SUP[Superset BI]
+    OM[OpenMetadata<br/>catalog + lineage]
+  end
+  subgraph OPS[Cross-cutting]
+    KC[Keycloak IdP]
+    PP[Pinpoint APM]
+    RED[(Redis)]
+    NGX[Nginx]
+  end
+  MEL --> MINIO & PG
+  MINIO --> TRINO
+  PG --> TRINO
+  TRINO --> DBT --> TRINO
+  TRINO --> SUP
+  DBT -. lineage .-> OM
+  PG --- OM
+  PP -. traces .-> SUP & OM

@@ -1,0 +1,328 @@
+# OpenMetadata ingestion as Kubernetes CronJobs (server-only, no Airflow).
+# Each job renders its YAML with python os.path.expandvars (injecting secrets
+# from env) then runs `metadata ingest`. Secrets live in om-ingestion-secrets;
+# JWT is the ingestion-bot token. Connectors:
+#   - host-postgres : host PG 17 via read-only om_reader, all user DBs
+#   - trino-iceberg : the Iceberg warehouse (MinIO) surfaced through Trino
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: om-ingestion-config
+  namespace: openmetadata
+data:
+  postgres.yaml: |
+    source:
+      type: postgres
+      serviceName: host-postgres
+      serviceConnection:
+        config:
+          type: Postgres
+          username: om_reader
+          authType:
+            password: ${PG_READER_PASSWORD}
+          hostPort: 10.42.0.1:5432
+          database: postgres
+          ingestAllDatabases: true
+      sourceConfig:
+        config:
+          type: DatabaseMetadata
+          databaseFilterPattern:
+            includes:
+              - "^superset$"
+              - "^camunda$"
+              - "^iceberg$"
+              - "^postgres$"
+          schemaFilterPattern:
+            excludes:
+              - "^information_schema$"
+              - "^pg_catalog$"
+    sink:
+      type: metadata-rest
+      config: {}
+    workflowConfig:
+      loggerLevel: INFO
+      openMetadataServerConfig:
+        hostPort: http://openmetadata:8585/api
+        authProvider: openmetadata
+        securityConfig:
+          jwtToken: ${OM_JWT_TOKEN}
+
+  trino.yaml: |
+    source:
+      type: trino
+      serviceName: trino-iceberg
+      serviceConnection:
+        config:
+          type: Trino
+          username: admin
+          hostPort: trino.trino.svc.cluster.local:8080
+      sourceConfig:
+        config:
+          type: DatabaseMetadata
+          databaseFilterPattern:
+            includes:
+              - "^iceberg$"
+              - "^tpch$"
+          schemaFilterPattern:
+            excludes:
+              - "^information_schema$"
+              - "^sf.*$"
+    sink:
+      type: metadata-rest
+      config: {}
+    workflowConfig:
+      loggerLevel: INFO
+      openMetadataServerConfig:
+        hostPort: http://openmetadata:8585/api
+        authProvider: openmetadata
+        securityConfig:
+          jwtToken: ${OM_JWT_TOKEN}
+
+  trino-lineage.yaml: |
+    source:
+      type: trino-lineage
+      serviceName: trino-iceberg
+      serviceConnection:
+        config:
+          type: Trino
+          username: admin
+          hostPort: trino.trino.svc.cluster.local:8080
+          catalog: iceberg
+      sourceConfig:
+        config:
+          type: DatabaseLineage
+          queryLogDuration: 1
+          resultLimit: 10000
+    sink:
+      type: metadata-rest
+      config: {}
+    workflowConfig:
+      loggerLevel: INFO
+      openMetadataServerConfig:
+        hostPort: http://openmetadata:8585/api
+        authProvider: openmetadata
+        securityConfig:
+          jwtToken: ${OM_JWT_TOKEN}
+
+  trino-usage.yaml: |
+    source:
+      type: trino-usage
+      serviceName: trino-iceberg
+      serviceConnection:
+        config:
+          type: Trino
+          username: admin
+          hostPort: trino.trino.svc.cluster.local:8080
+          catalog: iceberg
+      sourceConfig:
+        config:
+          queryLogDuration: 1
+          resultLimit: 1000
+    processor:
+      type: query-parser
+      config: {}
+    stage:
+      type: table-usage
+      config:
+        filename: /tmp/trino_usage
+    bulkSink:
+      type: metadata-usage
+      config:
+        filename: /tmp/trino_usage
+    workflowConfig:
+      loggerLevel: INFO
+      openMetadataServerConfig:
+        hostPort: http://openmetadata:8585/api
+        authProvider: openmetadata
+        securityConfig:
+          jwtToken: ${OM_JWT_TOKEN}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: om-ingest-postgres
+  namespace: openmetadata
+spec:
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: ingest
+            image: docker.getcollate.io/openmetadata/ingestion:1.13.0
+            command: ["/bin/bash", "-c"]
+            args:
+              - >
+                python -c "import os,sys;sys.stdout.write(os.path.expandvars(sys.stdin.read()))"
+                < /config/postgres.yaml > /tmp/postgres.yaml &&
+                metadata ingest -c /tmp/postgres.yaml
+            env:
+              - name: OM_JWT_TOKEN
+                valueFrom:
+                  secretKeyRef:
+                    name: om-ingestion-secrets
+                    key: jwt-token
+              - name: PG_READER_PASSWORD
+                valueFrom:
+                  secretKeyRef:
+                    name: om-ingestion-secrets
+                    key: pg-reader-password
+            volumeMounts:
+              - name: config
+                mountPath: /config
+            resources:
+              requests:
+                cpu: "100m"
+                memory: "512Mi"
+              limits:
+                cpu: "1000m"
+                memory: "1Gi"
+          volumes:
+            - name: config
+              configMap:
+                name: om-ingestion-config
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: om-ingest-trino
+  namespace: openmetadata
+spec:
+  schedule: "30 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: ingest
+            image: docker.getcollate.io/openmetadata/ingestion:1.13.0
+            command: ["/bin/bash", "-c"]
+            args:
+              - >
+                python -c "import os,sys;sys.stdout.write(os.path.expandvars(sys.stdin.read()))"
+                < /config/trino.yaml > /tmp/trino.yaml &&
+                metadata ingest -c /tmp/trino.yaml
+            env:
+              - name: OM_JWT_TOKEN
+                valueFrom:
+                  secretKeyRef:
+                    name: om-ingestion-secrets
+                    key: jwt-token
+            volumeMounts:
+              - name: config
+                mountPath: /config
+            resources:
+              requests:
+                cpu: "100m"
+                memory: "512Mi"
+              limits:
+                cpu: "1000m"
+                memory: "1Gi"
+          volumes:
+            - name: config
+              configMap:
+                name: om-ingestion-config
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: om-ingest-trino-lineage
+  namespace: openmetadata
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: ingest
+            image: docker.getcollate.io/openmetadata/ingestion:1.13.0
+            command: ["/bin/bash", "-c"]
+            args:
+              - >
+                python -c "import os,sys;sys.stdout.write(os.path.expandvars(sys.stdin.read()))"
+                < /config/trino-lineage.yaml > /tmp/trino-lineage.yaml &&
+                metadata ingest -c /tmp/trino-lineage.yaml
+            env:
+              - name: OM_JWT_TOKEN
+                valueFrom:
+                  secretKeyRef:
+                    name: om-ingestion-secrets
+                    key: jwt-token
+            volumeMounts:
+              - name: config
+                mountPath: /config
+            resources:
+              requests:
+                cpu: "100m"
+                memory: "512Mi"
+              limits:
+                cpu: "1000m"
+                memory: "1Gi"
+          volumes:
+            - name: config
+              configMap:
+                name: om-ingestion-config
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: om-ingest-trino-usage
+  namespace: openmetadata
+spec:
+  schedule: "30 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: ingest
+            image: docker.getcollate.io/openmetadata/ingestion:1.13.0
+            command: ["/bin/bash", "-c"]
+            args:
+              - >
+                python -c "import os,sys;sys.stdout.write(os.path.expandvars(sys.stdin.read()))"
+                < /config/trino-usage.yaml > /tmp/trino-usage.yaml &&
+                metadata usage -c /tmp/trino-usage.yaml
+            env:
+              - name: OM_JWT_TOKEN
+                valueFrom:
+                  secretKeyRef:
+                    name: om-ingestion-secrets
+                    key: jwt-token
+            volumeMounts:
+              - name: config
+                mountPath: /config
+            resources:
+              requests:
+                cpu: "100m"
+                memory: "512Mi"
+              limits:
+                cpu: "1000m"
+                memory: "1Gi"
+          volumes:
+            - name: config
+              configMap:
+                name: om-ingestion-config

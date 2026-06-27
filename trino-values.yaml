@@ -1,0 +1,74 @@
+image:
+  tag: "480"
+
+# Inject lakehouse credentials into every Trino pod; catalogs reference them
+# with ${ENV:VAR} so no plaintext lives in this file.
+envFrom:
+  - secretRef:
+      name: lakehouse-creds
+
+server:
+  workers: 2
+
+service:
+  type: NodePort
+  port: 8080
+  nodePort: 30980
+
+# Heaps: 1G per JVM (coordinator + 2 workers).
+# query.max-memory-per-node + heap-headroom must fit inside the 1G heap,
+# so shrink both (chart defaults them to 1GB + ~307MB, which overflows 1G).
+coordinator:
+  jvm:
+    maxHeapSize: "1G"
+  config:
+    query:
+      maxMemoryPerNode: "512MB"
+    memory:
+      heapHeadroomPerNode: "200MB"
+worker:
+  jvm:
+    maxHeapSize: "1G"
+  config:
+    query:
+      maxMemoryPerNode: "512MB"
+    memory:
+      heapHeadroomPerNode: "200MB"
+
+catalogs:
+  tpch: |
+    connector.name=tpch
+    tpch.splits-per-node=4
+  tpcds: |
+    connector.name=tpcds
+    tpcds.splits-per-node=4
+  # External: query the host PostgreSQL 17 over the k3s bridge.
+  # pg_hba currently permits the pod CIDR only for db=superset / user=superset.
+  postgresql: |
+    connector.name=postgresql
+    connection-url=jdbc:postgresql://10.42.0.1:5432/superset
+    connection-user=superset
+    connection-password=${ENV:PG_SUPERSET_PASSWORD}
+  # Main host PG database (PostGIS / pgvector) via the dedicated read-only trino role.
+  postgres_main: |
+    connector.name=postgresql
+    connection-url=jdbc:postgresql://10.42.0.1:5432/postgres
+    connection-user=trino
+    connection-password=${ENV:PG_TRINO_PASSWORD}
+  # Iceberg on MinIO: JDBC catalog (metadata in host PG 'iceberg' db) + native S3.
+  # No separate Hive metastore needed.
+  iceberg: |
+    connector.name=iceberg
+    iceberg.catalog.type=jdbc
+    iceberg.jdbc-catalog.catalog-name=iceberg
+    iceberg.jdbc-catalog.driver-class=org.postgresql.Driver
+    iceberg.jdbc-catalog.connection-url=jdbc:postgresql://10.42.0.1:5432/iceberg
+    iceberg.jdbc-catalog.connection-user=trino
+    iceberg.jdbc-catalog.connection-password=${ENV:PG_TRINO_PASSWORD}
+    iceberg.jdbc-catalog.default-warehouse-dir=s3://warehouse/
+    fs.native-s3.enabled=true
+    s3.endpoint=http://minio.minio.svc.cluster.local:9000
+    s3.region=us-east-1
+    s3.path-style-access=true
+    s3.aws-access-key=${ENV:MINIO_ACCESS_KEY}
+    s3.aws-secret-key=${ENV:MINIO_SECRET_KEY}

@@ -1,0 +1,31 @@
+spec:
+  template:
+    spec:
+      volumes:
+        - name: pinpoint-agent
+          emptyDir: {}
+      initContainers:
+        - name: install-pinpoint-agent
+          image: pinpointdocker/pinpoint-agent:3.0.3
+          command: ['sh', '-c', 'cp -a /pinpoint-agent/. /target-agent/']
+          volumeMounts:
+            - name: pinpoint-agent
+              mountPath: /target-agent
+      containers:
+        - name: camunda
+          volumeMounts:
+            - name: pinpoint-agent
+              mountPath: /pinpoint-agent
+          env:
+            - name: JAVA_TOOL_OPTIONS
+              value: >-
+                -javaagent:/pinpoint-agent/pinpoint-bootstrap.jar
+                -Dpinpoint.agentId=camunda-agent
+                -Dpinpoint.applicationName=camunda
+                -Dprofiler.transport.grpc.collector.ip=pinpoint-collector.pinpoint.svc.cluster.local
+                -Dprofiler.transport.grpc.agent.collector.port=9991
+                -Dprofiler.transport.grpc.metadata.collector.port=9992
+                -Dprofiler.transport.grpc.stat.collector.port=9992
+                -Dprofiler.transport.grpc.span.collector.port=9993
+                -Dprofiler.sampling.type=PERCENT
+                -Dprofiler.sampling.percent.sampling-rate=100

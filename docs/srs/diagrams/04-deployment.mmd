@@ -1,0 +1,25 @@
+flowchart TB
+  subgraph NODE[k3s node deephealth - 192.168.100.251 - pod CIDR 10.42.0.0/16]
+    HOSTPG[(Host PostgreSQL 17<br/>10.42.0.1:5432)]
+    subgraph NS[Namespaces / Pods]
+      direction LR
+      A[meltano]
+      B[minio :30900/30901]
+      C[minio-b :30910/30911]
+      D[trino :8080]
+      E[dbt]
+      F[superset :30988]
+      G[openmetadata :30985<br/>+ OpenSearch]
+      H[camunda :30888]
+      I[keycloak :30880]
+      J[forecast CronJob]
+      K[pinpoint :30992<br/>HBase/ZK/MySQL/Redis]
+    end
+  end
+  USERS([Users / Browsers]) -->|NodePorts| F & G & H & I & K
+  F --> D
+  D --> B
+  E --> D
+  H --> HOSTPG
+  F --> HOSTPG
+  G --> HOSTPG

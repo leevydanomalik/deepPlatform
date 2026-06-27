@@ -1,0 +1,33 @@
+# OpenMetadata dependencies chart (open-metadata/openmetadata-dependencies 1.13.0)
+# We only want OpenSearch. The host PostgreSQL replaces the bundled MySQL,
+# and Airflow/ingestion was intentionally left out (server-only deploy).
+global:
+  security:
+    allowInsecureImages: true
+
+mysql:
+  enabled: false
+
+airflow:
+  enabled: false
+
+opensearch:
+  enabled: true
+  clusterName: opensearch
+  fullnameOverride: opensearch
+  singleNode: true
+  protocol: http
+  opensearchJavaOpts: "-Xmx1g -Xms1g"
+  persistence:
+    size: 30Gi
+  config:
+    opensearch.yml: |
+      plugins.security.disabled: true
+      indices.query.bool.max_clause_count: 4096
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "1500Mi"
+    limits:
+      cpu: "2000m"
+      memory: "3Gi"

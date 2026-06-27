@@ -1,0 +1,53 @@
+global:
+  metric:
+    enabled: false
+batch:
+  enabled: false
+flink:
+  enabled: false
+zookeeper:
+  replicaCount: 1
+  persistence:
+    size: 2Gi
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits:   { cpu: 500m, memory: 512Mi }
+hbase:
+  persistence:
+    size: 20Gi
+  resources:
+    requests: { cpu: 500m, memory: 1Gi }
+    limits:   { cpu: 2,    memory: 3Gi }
+mysql:
+  primary:
+    persistence:
+      size: 10Gi
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits:   { cpu: 1,    memory: 1Gi }
+redis:
+  master:
+    persistence:
+      size: 8Gi
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits:   { cpu: 500m, memory: 512Mi }
+collector:
+  resources:
+    requests: { cpu: 500m, memory: 1Gi }
+    limits:   { cpu: 2,    memory: 2Gi }
+  service:
+    type: ClusterIP
+web:
+  resources:
+    requests: { cpu: 500m, memory: 1Gi }
+    limits:   { cpu: 2,    memory: 2Gi }
+  service:
+    type: ClusterIP
+quickstart:
+  enabled: true
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits:   { cpu: 500m, memory: 1Gi }
+agent:
+  enabled: false

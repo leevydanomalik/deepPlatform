@@ -1,0 +1,151 @@
+service:
+  type: NodePort
+  port: 8088
+  nodePort:
+    http: 30988
+
+# The 6.1.0 image ships no Postgres driver and the venv is read-only for uid 1000.
+# Install psycopg2-binary into the writable HOME and put it on PYTHONPATH.
+# (sourced before init/node/worker startup, so the export propagates)
+bootstrapScript: |
+  #!/bin/bash
+  # Drivers into writable HOME (venv is read-only for uid 1000): Postgres + DuckDB + Trino.
+  pip install --quiet --target /app/superset_home/pylibs psycopg2-binary duckdb duckdb-engine 'trino[sqlalchemy]' \
+    || pip install --target /app/superset_home/pylibs psycopg2-binary duckdb duckdb-engine 'trino[sqlalchemy]'
+  # duckdb-engine / trino pull SQLAlchemy 2.x into pylibs, which shadows Superset
+  # 6.1.0's pinned SQLAlchemy 1.4 on PYTHONPATH and breaks it (eagerload removed in 2.0).
+  # Drop it so the venv's SQLAlchemy wins; the DuckDB/Trino dialects are 1.4-compatible.
+  rm -rf /app/superset_home/pylibs/sqlalchemy /app/superset_home/pylibs/SQLAlchemy-*.dist-info 2>/dev/null || true
+  export PYTHONPATH="/app/superset_home/pylibs:${PYTHONPATH}"
+  # --- DuckDB connectors + persistent secrets for MinIO (S3) and host Postgres ---
+  export DUCKDB_SECRET_DIR=/app/superset_home/duckdb/secrets
+  mkdir -p "$DUCKDB_SECRET_DIR"
+  cat > /app/superset_home/duckdb_init.py <<'PYEOF'
+  import duckdb, os
+  d = os.environ["DUCKDB_SECRET_DIR"]
+  con = duckdb.connect(config={"secret_directory": d})
+  for ext in ("httpfs", "postgres_scanner"):
+      try:
+          con.execute(f"INSTALL {ext}"); con.execute(f"LOAD {ext}")
+      except Exception as e:
+          print("duckdb extension", ext, "warning:", e)
+  con.execute(f"""CREATE OR REPLACE PERSISTENT SECRET minio (
+      TYPE s3, KEY_ID '{os.environ['MINIO_ACCESS_KEY']}', SECRET '{os.environ['MINIO_SECRET_KEY']}',
+      ENDPOINT 'minio.minio.svc.cluster.local:9000', URL_STYLE 'path', USE_SSL false)""")
+  con.execute(f"""CREATE OR REPLACE PERSISTENT SECRET pg (
+      TYPE postgres, HOST '10.42.0.1', PORT 5432,
+      DATABASE 'superset', USER 'superset', PASSWORD '{os.environ['DB_PASS']}')""")
+  con.close()
+  print("duckdb: connectors installed, persistent secrets ready in", d)
+  PYEOF
+  python /app/superset_home/duckdb_init.py || echo "duckdb init failed (non-fatal)"
+  # build_lake.py: regenerate the browsable lakehouse DB from the Iceberg catalog.
+  # Every row in iceberg_tables -> a DuckDB view via iceberg_scan(metadata_location);
+  # Iceberg namespaces become schemas. No hardcoded list -> new dbt models appear on
+  # (re)build. Reusable for on-demand refresh: python build_lake.py
+  cat > /app/superset_home/build_lake.py <<'PYEOF'
+  import duckdb, os
+  SD="/app/superset_home/duckdb/secrets"
+  TMP="/app/superset_home/lake.duckdb.new"; DST="/app/superset_home/lake.duckdb"
+  if os.path.exists(TMP): os.remove(TMP)
+  lake = duckdb.connect(TMP, config={"secret_directory": SD})
+  for e in ("httpfs","postgres","iceberg"):
+      lake.execute("INSTALL "+e); lake.execute("LOAD "+e)
+  lake.execute(f"ATTACH 'host=10.42.0.1 port=5432 dbname=iceberg user=trino password={os.environ['PG_TRINO_PASSWORD']}' AS icat (TYPE postgres, READ_ONLY)")
+  rows = lake.execute("SELECT table_namespace, table_name, metadata_location FROM icat.public.iceberg_tables").fetchall()
+  n = 0
+  for ns, tn, loc in rows:
+      try:
+          lake.execute('CREATE SCHEMA IF NOT EXISTS "'+ns+'"')
+          lake.execute('CREATE OR REPLACE VIEW "'+ns+'"."'+tn+'" AS SELECT * FROM iceberg_scan(\''+loc+'\')')
+          n += 1
+      except Exception as ex:
+          print("lake view skip", ns, tn, str(ex)[:100])
+  lake.execute("DETACH icat"); lake.close()
+  os.replace(TMP, DST)
+  print("duckdb: lakehouse rebuilt from catalog,", n, "of", len(rows), "tables")
+  PYEOF
+  python /app/superset_home/build_lake.py || echo "lake build failed (non-fatal)"
+  # Self-refresh the lakehouse from the Iceberg catalog every 5 min, so new dbt/Trino
+  # models appear automatically with no restart or manual step (atomic file swap).
+  ( while true; do sleep 300; python /app/superset_home/build_lake.py >/dev/null 2>&1 || true; done ) &
+  if [ ! -f ~/bootstrap ]; then echo "Running Superset with uid $(id -u)" > ~/bootstrap; fi
+
+# All credentials come from the `lakehouse-creds` Secret (see extraEnvRaw below).
+configOverrides:
+  secret_key: |
+    import os
+    SECRET_KEY = os.environ["SUPERSET_SECRET_KEY"]
+  # Snappier table/schema discovery so new lakehouse views show up in the UI fast
+  table_cache: |
+    TABLE_NAMES_CACHE_CONFIG = {"CACHE_TYPE": "SimpleCache", "CACHE_DEFAULT_TIMEOUT": 30}
+    SCHEMA_CACHE_DEFAULT_TIMEOUT = 30
+
+# Inject all secrets as env vars from the lakehouse-creds Secret. extraEnvRaw renders
+# explicit `env:` entries, which override the chart's envFrom-sourced DB_PASS/REDIS_PASSWORD.
+extraEnvRaw:
+  - name: DB_PASS
+    valueFrom: { secretKeyRef: { name: lakehouse-creds, key: DB_PASS } }
+  - name: REDIS_PASSWORD
+    valueFrom: { secretKeyRef: { name: lakehouse-creds, key: REDIS_PASSWORD } }
+  - name: MINIO_ACCESS_KEY
+    valueFrom: { secretKeyRef: { name: lakehouse-creds, key: MINIO_ACCESS_KEY } }
+  - name: MINIO_SECRET_KEY
+    valueFrom: { secretKeyRef: { name: lakehouse-creds, key: MINIO_SECRET_KEY } }
+  - name: PG_TRINO_PASSWORD
+    valueFrom: { secretKeyRef: { name: lakehouse-creds, key: PG_TRINO_PASSWORD } }
+  - name: SUPERSET_SECRET_KEY
+    valueFrom: { secretKeyRef: { name: lakehouse-creds, key: SUPERSET_SECRET_KEY } }
+  - name: SUPERSET_ADMIN_PASSWORD
+    valueFrom: { secretKeyRef: { name: lakehouse-creds, key: SUPERSET_ADMIN_PASSWORD } }
+
+init:
+  loadExamples: false
+  createAdmin: true
+  adminUser:
+    username: admin
+    firstname: Superset
+    lastname: Admin
+    email: admin@superset.local
+    password: '${SUPERSET_ADMIN_PASSWORD}'   # expanded from env (lakehouse-creds) by the init shell
+
+# --- Use the EXISTING host PostgreSQL 17 (not the bundled chart DB) ---
+postgresql:
+  enabled: false
+
+# --- Use the EXISTING Redis (ns: redis), not the bundled chart Redis ---
+redis:
+  enabled: false
+
+supersetNode:
+  connections:
+    db_type: "postgresql"
+    db_host: "10.42.0.1"   # k3s flannel bridge -> reaches host PostgreSQL
+    db_port: "5432"
+    db_user: "superset"
+    db_pass: ""            # real value injected as env DB_PASS from lakehouse-creds
+    db_name: "superset"
+    # Existing Redis in the `redis` namespace (password-protected)
+    redis_host: "redis.redis.svc.cluster.local"
+    redis_port: "6379"
+    # Non-secret placeholder: the chart only checks truthiness here to emit the
+    # `:{env('REDIS_PASSWORD')}@` auth in the URL. The real value is injected as env
+    # REDIS_PASSWORD from lakehouse-creds (extraEnvRaw), which overrides this.
+    redis_password: "set-via-lakehouse-creds-secret"
+    redis_cache_db: "1"
+    redis_celery_db: "0"
+
+# Host has 24 CPUs; Celery's prefork pool defaults to one full-app process per
+# CPU and OOMs. Cap concurrency so the worker fits in its memory limit.
+supersetWorker:
+  command:
+    - "/bin/sh"
+    - "-c"
+    - ". {{ .Values.configMountPath }}/superset_bootstrap.sh; exec celery --app=superset.tasks.celery_app:app worker --concurrency=4"
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 512Mi
+  limits:
+    memory: 2Gi

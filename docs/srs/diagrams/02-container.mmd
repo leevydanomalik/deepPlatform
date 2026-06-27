@@ -1,0 +1,28 @@
+C4Container
+title Container View - Modern Data Platform
+Person(user, "Platform Users", "Engineers, analysts, stewards")
+System_Boundary(k3s, "k3s node deephealth (192.168.100.251)") {
+  Container(meltano, "Meltano", "ELT", "Extract/load pipelines")
+  Container(minio, "MinIO", "S3 object store", "Iceberg warehouse :9000")
+  ContainerDb(pg, "PostgreSQL 17", "Host DB 10.42.0.1:5432", "Superset/Camunda/OpenMetadata backends")
+  Container(trino, "Trino", "Query engine :8080", "Catalogs iceberg, tpch")
+  Container(dbt, "dbt (dbt-trino)", "Transform", "Staging + marts, lineage push")
+  Container(superset, "Superset 6.1.0", "BI :30988", "ECharts dashboards")
+  Container(om, "OpenMetadata 1.13", "Catalog :30985", "Metadata, lineage; OpenSearch")
+  Container(camunda, "Camunda", "BPM :30888", "Process orchestration")
+  Container(keycloak, "Keycloak", "IdP :30880", "Identity")
+  Container(forecast, "Forecast", "ML CronJob", "Time-series forecasts")
+  Container(pinpoint, "Pinpoint 3.0.3", "APM :30992", "Distributed tracing")
+}
+Rel(user, superset, "Views dashboards", "HTTPS")
+Rel(user, om, "Browses catalog", "HTTPS")
+Rel(meltano, minio, "Loads")
+Rel(meltano, pg, "Loads")
+Rel(trino, minio, "Reads Iceberg")
+Rel(dbt, trino, "Runs models")
+Rel(dbt, om, "Pushes lineage")
+Rel(superset, trino, "Queries")
+Rel(om, pg, "Stores metadata")
+Rel(camunda, pg, "Persists state")
+Rel(pinpoint, camunda, "Traces", "gRPC agent")
+UpdateLayoutConfig($c4ShapeInRow="4", $c4BoundaryInRow="1")

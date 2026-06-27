@@ -1,0 +1,93 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: camunda
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: camunda-db
+  namespace: camunda
+type: Opaque
+stringData:
+  # Host PostgreSQL 17 (reachable from pods via the k3s gateway 10.42.0.1)
+  DB_DRIVER: "org.postgresql.Driver"
+  DB_URL: "jdbc:postgresql://10.42.0.1:5432/camunda"
+  DB_USERNAME: "camunda"
+  DB_PASSWORD: "82e1d602adb8bac443aad9a3bc0f917a"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: camunda
+  namespace: camunda
+  labels:
+    app: camunda
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: camunda
+  template:
+    metadata:
+      labels:
+        app: camunda
+    spec:
+      containers:
+        - name: camunda
+          # Camunda Platform 7 (Tomcat distro: Cockpit/Tasklist/Admin + REST API)
+          image: camunda/camunda-bpm-platform:latest
+          envFrom:
+            - secretRef:
+                name: camunda-db
+          env:
+            # Block startup until the host DB is reachable
+            - name: WAIT_FOR
+              value: "10.42.0.1:5432"
+            - name: WAIT_FOR_TIMEOUT
+              value: "60"
+            - name: DB_VALIDATE_ON_BORROW
+              value: "true"
+            - name: JAVA_OPTS
+              value: "-Xmx768m -XX:MaxMetaspaceSize=256m"
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 1536Mi
+          readinessProbe:
+            httpGet:
+              path: /camunda/
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 90
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: camunda
+  namespace: camunda
+  labels:
+    app: camunda
+spec:
+  type: NodePort
+  selector:
+    app: camunda
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      nodePort: 30888

@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Python virtualenvs & caches
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+
+# SRS generator build artifacts
+docs/srs/png/
+
+# Subagent workflow scratch
+**/.superpowers/
+
+# OS / editor cruft
+.DS_Store
+*.swp

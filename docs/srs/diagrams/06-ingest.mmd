@@ -1,0 +1,10 @@
+sequenceDiagram
+  participant S as Source System
+  participant M as Meltano (ELT)
+  participant O as MinIO / Iceberg
+  participant P as Host PostgreSQL
+  M->>S: Extract (tap)
+  S-->>M: Records
+  M->>O: Load to Iceberg warehouse
+  M->>P: Load to relational tables
+  Note over M,O: Scheduled / on-demand ELT run

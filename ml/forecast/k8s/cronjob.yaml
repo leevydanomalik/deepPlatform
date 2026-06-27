@@ -1,0 +1,27 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: revenue-forecast
+  namespace: trino
+spec:
+  schedule: "0 2 1 * *"      # 02:00 on the 1st of each month
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: forecast
+              image: docker.io/library/forecast:0.1.0
+              imagePullPolicy: Never
+              env:
+                - name: TRINO_HOST
+                  value: trino.trino.svc.cluster.local
+                - name: TRINO_PORT
+                  value: "8080"
+                - name: TRINO_USER
+                  value: forecast

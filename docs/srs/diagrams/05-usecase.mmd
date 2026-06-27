@@ -1,0 +1,8 @@
+flowchart LR
+  DE([Data Engineer]); AN([Analyst]); ST([Data Steward]); OP([Platform Admin])
+  UC1((Build ELT pipeline)); UC2((Develop dbt models)); UC3((Explore data / SQL)); UC4((Build dashboards))
+  UC5((Browse catalog)); UC6((Review lineage)); UC7((Deploy services)); UC8((Monitor traces))
+  DE --- UC1 & UC2
+  AN --- UC3 & UC4
+  ST --- UC5 & UC6
+  OP --- UC7 & UC8

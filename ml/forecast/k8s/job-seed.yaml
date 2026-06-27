@@ -1,0 +1,21 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: revenue-forecast-seed
+  namespace: trino
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: forecast
+          image: docker.io/library/forecast:0.1.0
+          imagePullPolicy: Never
+          env:
+            - name: TRINO_HOST
+              value: trino.trino.svc.cluster.local
+            - name: TRINO_PORT
+              value: "8080"
+            - name: TRINO_USER
+              value: forecast

@@ -1,0 +1,11 @@
+sequenceDiagram
+  participant J as JVM App (e.g. Camunda)
+  participant A as Pinpoint Agent (-javaagent)
+  participant C as Collector (gRPC 9991/9992/9993)
+  participant H as HBase
+  participant W as Pinpoint Web :30992
+  J->>A: Method / JDBC spans
+  A->>C: Stream spans + stats
+  C->>H: Persist trace data
+  W->>H: Query server map / traces
+  W-->>W: Render servermap V3

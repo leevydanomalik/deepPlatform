@@ -1,0 +1,65 @@
+# OpenMetadata server (open-metadata/openmetadata 1.13.0)
+# Backend: host PostgreSQL 17 at 10.42.0.1:5432 (see pg-openmetadata-setup.sh).
+# Search: in-cluster OpenSearch from the dependencies chart.
+# Auth: built-in basic auth. Ingestion (Airflow) intentionally disabled.
+replicaCount: 1
+
+openmetadata:
+  config:
+    # ---- Relational store: reuse host PostgreSQL ----
+    database:
+      enabled: true
+      host: 10.42.0.1
+      port: 5432
+      driverClass: org.postgresql.Driver
+      dbScheme: postgresql
+      databaseName: openmetadata_db
+      auth:
+        username: openmetadata_user
+        password:
+          secretRef: openmetadata-db-secrets
+          secretKey: openmetadata-db-password
+      # Postgres takes no MySQL params; leave empty.
+      dbParams: ""
+
+    # ---- Search: in-cluster OpenSearch (deps chart, service "opensearch") ----
+    elasticsearch:
+      enabled: true
+      host: opensearch
+      searchType: opensearch
+      port: 9200
+      scheme: http
+      auth:
+        enabled: false
+
+    # ---- No ingestion / Airflow: server-only deploy ----
+    pipelineServiceClientConfig:
+      enabled: false
+
+    # ---- Authorization ----
+    authorizer:
+      enabled: true
+      initialAdmins:
+      - admin
+      principalDomain: open-metadata.org
+      enforcePrincipalDomain: false
+
+    # ---- Authentication: built-in basic auth ----
+    authentication:
+      enabled: true
+      clientType: public
+      provider: basic
+      enableSelfSignup: true
+
+# Keep service ClusterIP; a separate NodePort manifest exposes the UI on 30985.
+service:
+  type: ClusterIP
+  port: 8585
+
+resources:
+  requests:
+    cpu: "200m"
+    memory: "1Gi"
+  limits:
+    cpu: "2000m"
+    memory: "3Gi"

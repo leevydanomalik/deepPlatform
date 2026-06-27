@@ -1,0 +1,16 @@
+C4Context
+title System Context - Modern Data Platform (k3s "deephealth")
+Person(de, "Data Engineer", "Builds pipelines & models")
+Person(an, "Analyst", "Explores data, builds dashboards")
+Person(st, "Data Steward", "Curates catalog & lineage")
+Person(op, "Platform Admin", "Operates the cluster")
+System_Boundary(mdp, "Modern Data Platform") {
+  System(plat, "Data Platform (k3s)", "Ingest, store, query, transform, visualize, govern, observe")
+}
+System_Ext(src, "Source Systems", "Operational DBs / files / APIs")
+Rel(de, plat, "Builds ELT & dbt models")
+Rel(an, plat, "Queries & dashboards")
+Rel(st, plat, "Manages metadata & lineage")
+Rel(op, plat, "Deploys & monitors")
+Rel(plat, src, "Ingests from")
+UpdateLayoutConfig($c4ShapeInRow="3", $c4BoundaryInRow="1")

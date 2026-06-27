@@ -1,0 +1,19 @@
+# Exposes the OpenMetadata UI/API (8585) on the node at :30985,
+# matching the platform's NodePort convention (superset 30988, etc.).
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmetadata-nodeport
+  namespace: openmetadata
+  labels:
+    app.kubernetes.io/name: openmetadata
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: openmetadata
+    app.kubernetes.io/instance: openmetadata
+  ports:
+  - name: http
+    port: 8585
+    targetPort: 8585
+    nodePort: 30985

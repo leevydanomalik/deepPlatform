@@ -1,0 +1,6 @@
+#Chart
+**/Chart.lock
+**/charts/*.tgz
+
+#Docker
+docker-compose*

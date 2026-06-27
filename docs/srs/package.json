@@ -1,0 +1,19 @@
+{
+  "name": "mdp-srs",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Professional SRS (.docx) generator for the k3s Modern Data Platform",
+  "scripts": {
+    "render": "node render.mjs",
+    "assemble": "node assemble.mjs",
+    "build": "node render.mjs && node assemble.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "docx": "9.0.2"
+  },
+  "devDependencies": {
+    "@mermaid-js/mermaid-cli": "11.4.2"
+  }
+}

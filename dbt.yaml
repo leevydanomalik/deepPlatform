@@ -1,0 +1,356 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dbt
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dbt-project
+  namespace: dbt
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dbt-seed
+  namespace: dbt
+data:
+  dbt_project.yml: |
+    name: 'deephealth'
+    version: '1.0.0'
+    config-version: 2
+    profile: 'deephealth'
+    model-paths: ["models"]
+    target-path: "target"
+    clean-targets: ["target", "dbt_packages"]
+    models:
+      deephealth:
+        +materialized: table
+  profiles.yml: |
+    deephealth:
+      target: dev
+      outputs:
+        dev:
+          type: trino
+          method: none
+          user: admin
+          host: trino.trino.svc.cluster.local
+          port: 8080
+          http_scheme: http
+          database: iceberg      # Trino catalog -> Iceberg tables land in MinIO
+          schema: dbt
+          threads: 4
+  sources.yml: |
+    version: 2
+    sources:
+      - name: tpch
+        database: tpch      # Trino catalog
+        schema: tiny
+        tables:
+          - name: customer
+          - name: orders
+          - name: lineitem
+          - name: nation
+          - name: region
+  stg_orders.sql: |
+    -- Staging: orders from the declared tpch source (lineage roots at tpch.tiny.orders)
+    select
+        orderkey,
+        custkey,
+        orderstatus,
+        totalprice,
+        orderdate
+    from {{ source('tpch', 'orders') }}
+  stg_customer.sql: |
+    -- Staging: customers from the tpch source
+    select
+        custkey,
+        name      as customer_name,
+        nationkey,
+        mktsegment,
+        acctbal
+    from {{ source('tpch', 'customer') }}
+  stg_lineitem.sql: |
+    -- Staging: line items from the tpch source
+    select
+        orderkey,
+        partkey,
+        suppkey,
+        quantity,
+        extendedprice,
+        discount,
+        tax
+    from {{ source('tpch', 'lineitem') }}
+  customer_nation_revenue.sql: |
+    -- Mart: revenue per customer enriched with nation/region geography.
+    -- Lineage in: stg_customer + stg_orders + tpch.nation + tpch.region
+    with cust as (
+        select custkey, customer_name, nationkey, mktsegment
+        from {{ ref('stg_customer') }}
+    ),
+    geo as (
+        select n.nationkey, n.name as nation, r.name as region
+        from {{ source('tpch', 'nation') }} n
+        join {{ source('tpch', 'region') }} r on n.regionkey = r.regionkey
+    )
+    select
+        cust.custkey,
+        cust.customer_name,
+        cust.mktsegment,
+        geo.nation,
+        geo.region,
+        count(o.orderkey)  as orders,
+        sum(o.totalprice)  as revenue
+    from cust
+    join geo on cust.nationkey = geo.nationkey
+    join {{ ref('stg_orders') }} o on o.custkey = cust.custkey
+    group by 1, 2, 3, 4, 5
+  order_profit.sql: |
+    -- Mart: per-order economics from line items.
+    -- Lineage in: stg_orders + stg_lineitem
+    select
+        o.orderkey,
+        o.orderdate,
+        sum(l.extendedprice)                    as gross,
+        sum(l.extendedprice * (1 - l.discount)) as net_revenue,
+        sum(l.quantity)                         as units
+    from {{ ref('stg_orders') }} o
+    join {{ ref('stg_lineitem') }} l on l.orderkey = o.orderkey
+    group by 1, 2
+  daily_orders.sql: |
+    -- Aggregates the staging model (cross-references via ref)
+    select
+        orderdate,
+        count(*)        as orders,
+        sum(totalprice) as revenue
+    from {{ ref('stg_orders') }}
+    group by orderdate
+  refresh_superset.py: |
+    # Exec build_lake.py in every Superset pod so new models show up immediately.
+    from kubernetes import config, client
+    from kubernetes.stream import stream
+    config.load_incluster_config()
+    v1 = client.CoreV1Api()
+    cmd = ["sh", "-c", "PYTHONPATH=/app/superset_home/pylibs python /app/superset_home/build_lake.py"]
+    done = 0
+    for p in v1.list_namespaced_pod("superset", label_selector="release=superset").items:
+        if p.status.phase != "Running":
+            continue
+        if (p.metadata.labels or {}).get("app") not in ("superset", "superset-worker"):
+            continue
+        try:
+            out = stream(v1.connect_get_namespaced_pod_exec, p.metadata.name, "superset", command=cmd, container="superset", stderr=True, stdout=True, stdin=False, tty=False)
+            print("refreshed", p.metadata.name, (out or "").strip().splitlines()[-1:])
+            done += 1
+        except Exception as e:
+            print("refresh failed", p.metadata.name, str(e)[:120])
+    print("superset lakehouse refresh complete:", done, "pod(s)")
+  trigger_om_dbt.py: |
+    # After a dbt build, refresh OpenMetadata lineage by spawning Jobs from the
+    # ingestion CronJobs: dbt model lineage (reliable) + Trino query lineage
+    # (column-level, parses the just-issued CTAS while still in Trino history).
+    from kubernetes import config, client
+    config.load_incluster_config()
+    batch = client.BatchV1Api()
+    targets = [("dbt", "om-ingest-dbt"), ("openmetadata", "om-ingest-trino-lineage")]
+    for ns, cj_name in targets:
+        try:
+            cj = batch.read_namespaced_cron_job(cj_name, ns)
+        except Exception as e:
+            print("skip %s/%s:" % (ns, cj_name), str(e)[:100]); continue
+        spec = cj.spec.job_template.spec
+        spec.ttl_seconds_after_finished = 3600  # self-delete finished auto-jobs after 1h
+        job = client.V1Job(
+            api_version="batch/v1", kind="Job",
+            metadata=client.V1ObjectMeta(
+                generate_name=cj_name + "-auto-",
+                annotations={"cronjob.kubernetes.io/instantiate": "manual"}),
+            spec=spec)
+        created = batch.create_namespaced_job(ns, job)
+        print("triggered %s/%s ->" % (ns, cj_name), created.metadata.name)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dbt
+  namespace: dbt
+  labels:
+    app: dbt
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: dbt
+  template:
+    metadata:
+      labels:
+        app: dbt
+    spec:
+      serviceAccountName: dbt
+      initContainers:
+        - name: seed-project
+          image: busybox:1.36
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              mkdir -p /project/models
+              cp /seed/dbt_project.yml /project/dbt_project.yml
+              cp /seed/profiles.yml    /project/profiles.yml
+              cp /seed/sources.yml     /project/models/sources.yml
+              cp /seed/stg_orders.sql  /project/models/stg_orders.sql
+              cp /seed/stg_customer.sql /project/models/stg_customer.sql
+              cp /seed/stg_lineitem.sql /project/models/stg_lineitem.sql
+              cp /seed/daily_orders.sql /project/models/daily_orders.sql
+              cp /seed/customer_nation_revenue.sql /project/models/customer_nation_revenue.sql
+              cp /seed/order_profit.sql /project/models/order_profit.sql
+              cp /seed/refresh_superset.py /project/refresh_superset.py
+              cp /seed/trigger_om_dbt.py /project/trigger_om_dbt.py
+              echo "seeded dbt project:"; ls -R /project
+          volumeMounts:
+            - { name: project, mountPath: /project }
+            - { name: seed, mountPath: /seed }
+      containers:
+        - name: dbt
+          image: python:3.11-slim
+          workingDir: /project
+          env:
+            - { name: DBT_PROFILES_DIR, value: /project }
+            - { name: PIP_DISABLE_PIP_VERSION_CHECK, value: "1" }
+          command:
+            - /bin/sh
+            - -c
+            - |
+              pip install --no-cache-dir --quiet "dbt-trino" "kubernetes" || pip install --no-cache-dir "dbt-trino" "kubernetes"
+              # dbtx = dbt + auto-refresh of Superset's DuckDB lakehouse on success
+              cat > /usr/local/bin/dbtx <<'EOF'
+              #!/bin/sh
+              dbt "$@"; rc=$?
+              if [ "$rc" -eq 0 ]; then
+                echo ">> refreshing Superset lakehouse views..."; python /project/refresh_superset.py || true
+                case "$1" in
+                  run|build|seed|snapshot)
+                    echo ">> regenerating dbt catalog..."; DBT_PROFILES_DIR=/project dbt docs generate || true
+                    echo ">> triggering OpenMetadata dbt lineage ingestion..."; python /project/trigger_om_dbt.py || true
+                    ;;
+                  docs)
+                    echo ">> triggering OpenMetadata dbt lineage ingestion..."; python /project/trigger_om_dbt.py || true
+                    ;;
+                esac
+              fi
+              exit $rc
+              EOF
+              chmod +x /usr/local/bin/dbtx
+              echo "=== dbt ready ==="; dbt --version | head -3 || true
+              exec sleep infinity
+          volumeMounts:
+            - { name: project, mountPath: /project }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { memory: 1Gi }
+      volumes:
+        - name: project
+          persistentVolumeClaim:
+            claimName: dbt-project
+        - name: seed
+          configMap:
+            name: dbt-seed
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dbt
+  namespace: dbt
+---
+# Scoped: the dbt SA may only list pods and exec in the superset namespace
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: superset-exec
+  namespace: superset
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["get", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dbt-superset-exec
+  namespace: superset
+subjects:
+  - kind: ServiceAccount
+    name: dbt
+    namespace: dbt
+roleRef:
+  kind: Role
+  name: superset-exec
+  apiGroup: rbac.authorization.k8s.io
+---
+# Let the dbt SA trigger the OpenMetadata dbt-ingestion CronJob (spawn a Job)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: om-dbt-trigger
+  namespace: dbt
+rules:
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    verbs: ["get", "list"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dbt-om-trigger
+  namespace: dbt
+subjects:
+  - kind: ServiceAccount
+    name: dbt
+    namespace: dbt
+roleRef:
+  kind: Role
+  name: om-dbt-trigger
+  apiGroup: rbac.authorization.k8s.io
+---
+# Cross-namespace: let the dbt SA also trigger the Trino-lineage CronJob in ns openmetadata
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: om-lineage-trigger
+  namespace: openmetadata
+rules:
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    verbs: ["get", "list"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dbt-om-lineage-trigger
+  namespace: openmetadata
+subjects:
+  - kind: ServiceAccount
+    name: dbt
+    namespace: dbt
+roleRef:
+  kind: Role
+  name: om-lineage-trigger
+  apiGroup: rbac.authorization.k8s.io

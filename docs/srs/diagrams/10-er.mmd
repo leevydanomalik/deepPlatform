@@ -1,0 +1,9 @@
+erDiagram
+  DATABASE_SERVICE ||--o{ DATABASE : contains
+  DATABASE ||--o{ SCHEMA : contains
+  SCHEMA ||--o{ TABLE : contains
+  TABLE ||--o{ COLUMN : has
+  TABLE ||--o{ LINEAGE_EDGE : "upstream/downstream"
+  DASHBOARD ||--o{ CHART : contains
+  CHART }o--|| TABLE : "queries via dataset"
+  USER ||--o{ DASHBOARD : owns

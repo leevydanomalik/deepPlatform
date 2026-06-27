@@ -1,0 +1,11 @@
+sequenceDiagram
+  participant B as Browser
+  participant S as Superset 6.1.0
+  participant T as Trino
+  participant I as MinIO / Iceberg
+  B->>S: Open dashboard
+  S->>T: Execute query_context SQL
+  T->>I: Scan Iceberg tables
+  I-->>T: Data
+  T-->>S: Result set
+  S-->>B: ECharts visualization

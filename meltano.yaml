@@ -1,0 +1,274 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: meltano
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: meltano-project
+  namespace: meltano
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 3Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meltano-seed
+  namespace: meltano
+data:
+  meltano.yml: |
+    version: 1
+    default_environment: dev
+    project_id: deephealth-ingest
+    environments:
+      - name: dev
+    plugins:
+      extractors:
+        - name: tap-csv
+          variant: meltanolabs
+          pip_url: git+https://github.com/MeltanoLabs/tap-csv.git
+          config:
+            files:
+              - entity: customers
+                path: /project/data/customers.csv
+                keys: [id]
+      loaders:
+        - name: target-iceberg
+          namespace: target_iceberg
+          pip_url: -e /project/target-iceberg-pkg
+          executable: target-iceberg
+          config:
+            warehouse: s3://warehouse
+            s3_endpoint: http://minio.minio.svc.cluster.local:9000
+            namespace: raw
+            # catalog_uri, s3_access_key, s3_secret_key are supplied as TARGET_ICEBERG_*
+            # env vars from the lakehouse-creds Secret (envFrom on the container below).
+  customers.csv: |
+    id,name,country,signup_date
+    1,Acme,US,2025-01-15
+    2,Globex,DE,2025-02-20
+    3,Initech,GB,2025-03-10
+    4,Umbrella,FR,2025-04-05
+    5,Soylent,US,2025-05-12
+  refresh_superset.py: |
+    # Exec build_lake.py in every Superset pod so ingested tables show up immediately.
+    from kubernetes import config, client
+    from kubernetes.stream import stream
+    config.load_incluster_config()
+    v1 = client.CoreV1Api()
+    cmd = ["sh", "-c", "PYTHONPATH=/app/superset_home/pylibs python /app/superset_home/build_lake.py"]
+    done = 0
+    for p in v1.list_namespaced_pod("superset", label_selector="release=superset").items:
+        if p.status.phase != "Running":
+            continue
+        if (p.metadata.labels or {}).get("app") not in ("superset", "superset-worker"):
+            continue
+        try:
+            out = stream(v1.connect_get_namespaced_pod_exec, p.metadata.name, "superset", command=cmd, container="superset", stderr=True, stdout=True, stdin=False, tty=False)
+            print("refreshed", p.metadata.name, (out or "").strip().splitlines()[-1:])
+            done += 1
+        except Exception as e:
+            print("refresh failed", p.metadata.name, str(e)[:120])
+    print("superset lakehouse refresh complete:", done, "pod(s)")
+  pyproject.toml: |
+    [build-system]
+    requires = ["setuptools>=61"]
+    build-backend = "setuptools.build_meta"
+    [project]
+    name = "target-iceberg"
+    version = "0.1.0"
+    dependencies = ["pyiceberg[sql-postgres,pyarrow]", "s3fs", "psycopg2-binary", "pyarrow"]
+    [project.scripts]
+    target-iceberg = "target_iceberg:main"
+    [tool.setuptools]
+    py-modules = ["target_iceberg"]
+  target_iceberg.py: |
+    """Singer target -> Apache Iceberg (pyiceberg) with MERGE-by-key upsert."""
+    import sys, json, argparse, os
+    from collections import defaultdict
+    import pyarrow as pa
+    from pyiceberg.catalog.sql import SqlCatalog
+    from pyiceberg.exceptions import NoSuchTableError
+
+    def main():
+        ap = argparse.ArgumentParser()
+        ap.add_argument("-c", "--config")
+        args, _ = ap.parse_known_args()
+        cfg = json.load(open(args.config)) if args.config else {}
+        g = lambda k, d=None: cfg.get(k, os.environ.get("TARGET_ICEBERG_" + k.upper(), d))
+        catalog = SqlCatalog("iceberg", **{
+            "uri": g("catalog_uri"),
+            "warehouse": g("warehouse", "s3://warehouse"),
+            "s3.endpoint": g("s3_endpoint"),
+            "s3.access-key-id": g("s3_access_key"),
+            "s3.secret-access-key": g("s3_secret_key"),
+            "s3.path-style-access": "true",
+            "s3.region": g("s3_region", "us-east-1"),
+        })
+        ns = g("namespace", "raw")
+        catalog.create_namespace_if_not_exists(ns)
+        buffers = defaultdict(list)
+        keys = {}
+
+        def dedupe(tbl, jc):
+            cols = {c: tbl.column(c).to_pylist() for c in jc}
+            keep = {}
+            for i in range(tbl.num_rows):
+                keep[tuple(cols[c][i] for c in jc)] = i
+            return tbl.take(pa.array(sorted(keep.values())))
+
+        def flush(stream):
+            recs = buffers[stream]
+            if not recs:
+                return
+            tbl = pa.Table.from_pylist(recs)
+            full = ns + "." + stream
+            jc = keys.get(stream) or []
+            try:
+                it = catalog.load_table(full)
+                tbl = tbl.cast(it.schema().as_arrow(), safe=False)
+                if jc:
+                    tbl = dedupe(tbl, jc)
+                    r = it.upsert(tbl, join_cols=jc)
+                    sys.stderr.write("target-iceberg: upsert %d -> %s (updated=%d inserted=%d)\n" % (len(recs), full, r.rows_updated, r.rows_inserted))
+                else:
+                    it.append(tbl)
+                    sys.stderr.write("target-iceberg: append %d rows -> %s (no key)\n" % (len(recs), full))
+            except NoSuchTableError:
+                it = catalog.create_table(full, schema=tbl.schema)
+                if jc:
+                    tbl = dedupe(tbl, jc)
+                it.append(tbl)
+                sys.stderr.write("target-iceberg: created %s, inserted %d rows\n" % (full, tbl.num_rows))
+            buffers[stream] = []
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            t = msg.get("type")
+            if t == "SCHEMA":
+                if msg.get("key_properties"):
+                    keys[msg["stream"]] = msg["key_properties"]
+            elif t == "RECORD":
+                buffers[msg["stream"]].append(msg["record"])
+                if len(buffers[msg["stream"]]) >= 5000:
+                    flush(msg["stream"])
+            elif t == "STATE":
+                for s in list(buffers):
+                    flush(s)
+                sys.stdout.write(json.dumps(msg.get("value", {})) + "\n"); sys.stdout.flush()
+        for s in list(buffers):
+            flush(s)
+
+    if __name__ == "__main__":
+        main()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meltano
+  namespace: meltano
+  labels:
+    app: meltano
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: meltano
+  template:
+    metadata:
+      labels:
+        app: meltano
+    spec:
+      serviceAccountName: meltano
+      initContainers:
+        - name: seed-project
+          image: busybox:1.36
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              mkdir -p /project/data /project/target-iceberg-pkg
+              cp /seed/meltano.yml      /project/meltano.yml
+              cp /seed/customers.csv    /project/data/customers.csv
+              cp /seed/pyproject.toml   /project/target-iceberg-pkg/pyproject.toml
+              cp /seed/target_iceberg.py /project/target-iceberg-pkg/target_iceberg.py
+              cp /seed/refresh_superset.py /project/refresh_superset.py
+              echo "seeded meltano project:"; ls -R /project
+          volumeMounts:
+            - { name: project, mountPath: /project }
+            - { name: seed, mountPath: /seed }
+      containers:
+        - name: meltano
+          image: python:3.11-slim
+          workingDir: /project
+          envFrom:
+            - secretRef:
+                name: lakehouse-creds
+          env:
+            - { name: MELTANO_PROJECT_ROOT, value: /project }
+            - { name: PIP_DISABLE_PIP_VERSION_CHECK, value: "1" }
+          command:
+            - /bin/sh
+            - -c
+            - |
+              apt-get update -qq && apt-get install -y -qq git >/dev/null 2>&1 || echo "git install issue"
+              pip install --no-cache-dir --quiet "meltano" "kubernetes" || pip install --no-cache-dir "meltano" "kubernetes"
+              # meltanox = meltano + auto-refresh of Superset's DuckDB lakehouse after a run
+              cat > /usr/local/bin/meltanox <<'EOF'
+              #!/bin/sh
+              meltano "$@"; rc=$?
+              case "$1" in
+                run|elt|invoke) [ "$rc" -eq 0 ] && { echo ">> refreshing Superset lakehouse views..."; python /project/refresh_superset.py || true; } ;;
+              esac
+              exit $rc
+              EOF
+              chmod +x /usr/local/bin/meltanox
+              cd /project
+              echo "=== meltano install (taps + custom target, ~3-5 min) ==="
+              meltano install 2>&1 | tail -15 || echo "meltano install reported issues"
+              echo "=== meltano ready: $(meltano --version 2>/dev/null) ==="
+              exec sleep infinity
+          volumeMounts:
+            - { name: project, mountPath: /project }
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits:   { memory: 2Gi }
+      volumes:
+        - name: project
+          persistentVolumeClaim:
+            claimName: meltano-project
+        - name: seed
+          configMap:
+            name: meltano-seed
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: meltano
+  namespace: meltano
+---
+# Bind the meltano SA to the existing superset-exec Role (created with the dbt manifest)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: meltano-superset-exec
+  namespace: superset
+subjects:
+  - kind: ServiceAccount
+    name: meltano
+    namespace: meltano
+roleRef:
+  kind: Role
+  name: superset-exec
+  apiGroup: rbac.authorization.k8s.io

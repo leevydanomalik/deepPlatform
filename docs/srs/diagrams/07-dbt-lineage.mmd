@@ -1,0 +1,11 @@
+sequenceDiagram
+  participant U as Engineer (dbtx)
+  participant D as dbt-trino
+  participant T as Trino
+  participant O as OpenMetadata
+  U->>D: dbt run / build
+  D->>T: CREATE/REPLACE models (stg_*, marts)
+  T-->>D: Success
+  D->>D: dbt docs generate (manifest/catalog/run_results)
+  D->>O: Trigger ingestion job (push lineage)
+  O-->>U: Table-level lineage DAG updated

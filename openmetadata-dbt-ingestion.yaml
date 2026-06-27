@@ -1,0 +1,88 @@
+# dbt lineage/metadata ingestion for OpenMetadata.
+# Reads dbt artifacts (manifest.json + catalog.json + run_results.json) straight
+# off the dbt-project PVC and attaches dbt models, column-level lineage,
+# descriptions and test results to the existing `trino-iceberg` service.
+# Runs in ns `dbt` so it can mount the PVC (PVCs are namespace-scoped); on this
+# single node the RWO local-path PVC can be mounted read-only alongside the dbt pod.
+# Regenerate catalog.json with `dbt docs generate` for richest metadata.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: om-dbt-config
+  namespace: dbt
+data:
+  dbt.yaml: |
+    source:
+      type: dbt
+      serviceName: trino-iceberg
+      sourceConfig:
+        config:
+          type: DBT
+          dbtConfigSource:
+            dbtConfigType: local
+            dbtManifestFilePath: /project/target/manifest.json
+            dbtCatalogFilePath: /project/target/catalog.json
+            dbtRunResultsFilePath: /project/target/run_results.json
+    sink:
+      type: metadata-rest
+      config: {}
+    workflowConfig:
+      loggerLevel: INFO
+      openMetadataServerConfig:
+        hostPort: http://openmetadata.openmetadata.svc.cluster.local:8585/api
+        authProvider: openmetadata
+        securityConfig:
+          jwtToken: ${OM_JWT_TOKEN}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: om-ingest-dbt
+  namespace: dbt
+spec:
+  schedule: "0 4 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: ingest
+            image: docker.getcollate.io/openmetadata/ingestion:1.13.0
+            command: ["/bin/bash", "-c"]
+            args:
+              - >
+                python -c "import os,sys;sys.stdout.write(os.path.expandvars(sys.stdin.read()))"
+                < /config/dbt.yaml > /tmp/dbt.yaml &&
+                metadata ingest -c /tmp/dbt.yaml
+            env:
+              - name: OM_JWT_TOKEN
+                valueFrom:
+                  secretKeyRef:
+                    name: om-ingestion-secrets
+                    key: jwt-token
+            volumeMounts:
+              - name: config
+                mountPath: /config
+              - name: project
+                mountPath: /project
+                readOnly: true
+            resources:
+              requests:
+                cpu: "100m"
+                memory: "512Mi"
+              limits:
+                cpu: "1000m"
+                memory: "1Gi"
+          volumes:
+            - name: config
+              configMap:
+                name: om-dbt-config
+            - name: project
+              persistentVolumeClaim:
+                claimName: dbt-project
