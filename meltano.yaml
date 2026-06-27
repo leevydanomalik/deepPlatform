@@ -417,3 +417,65 @@ roleRef:
   kind: Role
   name: superset-exec
   apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: meltano-exec
+  namespace: meltano
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: meltano-exec
+  namespace: meltano
+subjects:
+  - kind: ServiceAccount
+    name: meltano
+    namespace: meltano
+roleRef:
+  kind: Role
+  name: meltano-exec
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: meltano-ingest-deephr
+  namespace: meltano
+spec:
+  schedule: "0 1 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          serviceAccountName: meltano
+          restartPolicy: Never
+          containers:
+            - name: trigger
+              image: bitnami/kubectl:latest
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -e
+                  POD=$(kubectl -n meltano get pod -l app=meltano \
+                    -o jsonpath='{.items[0].metadata.name}')
+                  echo "running deephr ingest in $POD"
+                  kubectl -n meltano exec "$POD" -- sh -lc \
+                    'cd /project && meltanox run tap-postgres target-iceberg-deephr'
+                  echo "deephr ingest complete"
