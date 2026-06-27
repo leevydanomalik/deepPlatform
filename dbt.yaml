@@ -21,6 +21,14 @@ metadata:
   name: dbt-seed
   namespace: dbt
 data:
+  generate_schema_name.sql: |
+    {% macro generate_schema_name(custom_schema_name, node) -%}
+        {%- if custom_schema_name is none -%}
+            {{ target.schema }}
+        {%- else -%}
+            {{ custom_schema_name | trim }}
+        {%- endif -%}
+    {%- endmacro %}
   dbt_project.yml: |
     name: 'deephealth'
     version: '1.0.0'
@@ -32,6 +40,8 @@ data:
     models:
       deephealth:
         +materialized: table
+        deephr:
+          +schema: deephr_marts
   profiles.yml: |
     deephealth:
       target: dev
@@ -58,6 +68,26 @@ data:
           - name: lineitem
           - name: nation
           - name: region
+      - name: deephr
+        database: iceberg
+        schema: deephr
+        tables:
+          - name: employees
+          - name: attendance
+          - name: salary_slips
+          - name: salary_slip_earnings
+          - name: payroll_periods
+          - name: payroll_cost_allocations
+          - name: job_applicants
+          - name: job_openings
+          - name: interviews
+          - name: applicant_ai_scores
+          - name: okr_objectives
+          - name: okr_key_results
+          - name: engagement_surveys
+          - name: engagement_responses
+          - name: training_events
+          - name: training_results
   stg_orders.sql: |
     -- Staging: orders from the declared tpch source (lineage roots at tpch.tiny.orders)
     select
@@ -174,6 +204,23 @@ data:
             spec=spec)
         created = batch.create_namespaced_job(ns, job)
         print("triggered %s/%s ->" % (ns, cj_name), created.metadata.name)
+  deephr__stg_employees.sql: |
+    select
+        id            as employee_id,
+        department,
+        position,
+        designation,
+        grade,
+        branch,
+        employment_type,
+        status,
+        hire_date,
+        relieving_date,
+        cast(salary as double) as salary,
+        gender,
+        (relieving_date is null) as is_active,
+        date_diff('day', date(from_iso8601_timestamp(hire_date)), coalesce(date(from_iso8601_timestamp(relieving_date)), current_date)) as tenure_days
+    from {{ source('deephr', 'employees') }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -204,6 +251,9 @@ spec:
             - |
               set -e
               mkdir -p /project/models
+              mkdir -p /project/macros /project/models/deephr
+              cp /seed/generate_schema_name.sql /project/macros/generate_schema_name.sql
+              cp /seed/deephr__stg_employees.sql /project/models/deephr/stg_employees.sql
               cp /seed/dbt_project.yml /project/dbt_project.yml
               cp /seed/profiles.yml    /project/profiles.yml
               cp /seed/sources.yml     /project/models/sources.yml
