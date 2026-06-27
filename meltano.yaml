@@ -467,7 +467,8 @@ spec:
           restartPolicy: Never
           containers:
             - name: trigger
-              image: bitnami/kubectl:latest
+              image: rancher/kubectl:v1.30.13
+              imagePullPolicy: IfNotPresent
               command:
                 - /bin/sh
                 - -c
