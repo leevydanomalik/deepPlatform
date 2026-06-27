@@ -37,6 +37,18 @@ data:
               - entity: customers
                 path: /project/data/customers.csv
                 keys: [id]
+        - name: tap-postgres
+          variant: meltanolabs
+          pip_url: git+https://github.com/MeltanoLabs/tap-postgres.git
+          config:
+            host: 192.168.100.205
+            port: 5432
+            user: postgres
+            database: deephr
+            filter_schemas: [public]
+            default_replication_method: FULL_TABLE
+          select:
+            - "public-*.*"
       loaders:
         - name: target-iceberg
           namespace: target_iceberg
@@ -48,6 +60,10 @@ data:
             namespace: raw
             # catalog_uri, s3_access_key, s3_secret_key are supplied as TARGET_ICEBERG_*
             # env vars from the lakehouse-creds Secret (envFrom on the container below).
+        - name: target-iceberg-deephr
+          inherit_from: target-iceberg
+          config:
+            namespace: deephr
   customers.csv: |
     id,name,country,signup_date
     1,Acme,US,2025-01-15
@@ -95,6 +111,110 @@ data:
     from pyiceberg.catalog.sql import SqlCatalog
     from pyiceberg.exceptions import NoSuchTableError
 
+    def _has_problem(t):
+        """Return True if type t (at any depth) contains null or empty-struct."""
+        if pa.types.is_null(t):
+            return True
+        if pa.types.is_struct(t) and t.num_fields == 0:
+            return True
+        if pa.types.is_struct(t):
+            return any(_has_problem(t.field(i).type) for i in range(t.num_fields))
+        if pa.types.is_list(t) or pa.types.is_large_list(t):
+            return _has_problem(t.value_type)
+        return False
+
+    def fix_array(arr):
+        """Fix a PyArrow array with problematic types.
+
+        Returns (fixed_array, new_type).
+        - ChunkedArray -> combine_chunks() first, then recurse
+        - null type    -> pa.string()  (cast via Arrow)
+        - struct<>     -> pa.string()  (empty struct: serialize via Python JSON)
+        - struct<...>  -> recurse into sub-fields
+        - list<...>    -> if problematic value type, serialize whole list to JSON string
+        """
+        # ChunkedArray: combine first so we can call .field() on StructArray
+        if isinstance(arr, pa.ChunkedArray):
+            if not _has_problem(arr.type):
+                return arr, arr.type
+            arr = arr.combine_chunks()
+
+        t = arr.type
+        if pa.types.is_null(t):
+            return arr.cast(pa.string()), pa.string()
+        elif pa.types.is_struct(t) and t.num_fields == 0:
+            # Empty struct: Arrow can't cast it to string; serialize via Python
+            return pa.array(
+                [json.dumps(v) if v is not None else None for v in arr.to_pylist()],
+                type=pa.string()
+            ), pa.string()
+        elif pa.types.is_struct(t):
+            if not _has_problem(t):
+                return arr, t
+            new_arrs, new_fields = [], []
+            for i in range(t.num_fields):
+                f = t.field(i)
+                sub = arr.field(f.name)
+                fixed_sub, new_ft = fix_array(sub)
+                new_arrs.append(fixed_sub)
+                new_fields.append(pa.field(f.name, new_ft, nullable=f.nullable))
+            new_struct_arr = pa.StructArray.from_arrays(new_arrs, fields=new_fields)
+            return new_struct_arr, pa.struct(new_fields)
+        elif pa.types.is_list(t) or pa.types.is_large_list(t):
+            if not _has_problem(t.value_type):
+                return arr, t
+            # Value type has problems; serialize the whole list to JSON string
+            return pa.array(
+                [json.dumps(v) if v is not None else None for v in arr.to_pylist()],
+                type=pa.string()
+            ), pa.string()
+        else:
+            return arr, t
+
+    def cast_nulls(tbl):
+        """Fix all problematic Arrow types in a Table (null, empty-struct, nested variants)."""
+        if not any(_has_problem(tbl.schema.field(i).type) for i in range(len(tbl.schema))):
+            return tbl
+        new_arrays, new_fields = [], []
+        for i in range(len(tbl.schema)):
+            f = tbl.schema.field(i)
+            col = tbl.column(i)
+            if _has_problem(f.type):
+                fixed_col, new_type = fix_array(col)
+                new_arrays.append(fixed_col)
+                new_fields.append(pa.field(f.name, new_type, nullable=f.nullable))
+            else:
+                new_arrays.append(col)
+                new_fields.append(f)
+        return pa.table(dict(zip([f.name for f in new_fields], new_arrays)))
+
+    def _make_array(vals):
+        """Build a PyArrow array; fall back to string on type conflict."""
+        try:
+            return pa.array(vals)
+        except (pa.lib.ArrowInvalid, pa.lib.ArrowTypeError, TypeError):
+            return pa.array([str(v) if v is not None else None for v in vals], type=pa.string())
+
+    def from_records(recs):
+        """Build a PyArrow Table from a list of dicts, handling mixed-type columns gracefully."""
+        if not recs:
+            return pa.table({})
+        try:
+            return pa.Table.from_pylist(recs)
+        except (pa.lib.ArrowInvalid, pa.lib.ArrowTypeError, TypeError):
+            all_keys = list(dict.fromkeys(k for r in recs for k in r))
+            arrays = {}
+            for col in all_keys:
+                vals = [r.get(col) for r in recs]
+                if any(isinstance(v, dict) for v in vals if v is not None):
+                    arrays[col] = pa.array(
+                        [json.dumps(v) if v is not None else None for v in vals],
+                        type=pa.string()
+                    )
+                else:
+                    arrays[col] = _make_array(vals)
+            return pa.table(arrays)
+
     def main():
         ap = argparse.ArgumentParser()
         ap.add_argument("-c", "--config")
@@ -114,6 +234,11 @@ data:
         catalog.create_namespace_if_not_exists(ns)
         buffers = defaultdict(list)
         keys = {}
+        skipped = []
+
+        def norm(stream):
+            s = stream[len("public-"):] if stream.startswith("public-") else stream
+            return s.replace("-", "_")
 
         def dedupe(tbl, jc):
             cols = {c: tbl.column(c).to_pylist() for c in jc}
@@ -122,30 +247,45 @@ data:
                 keep[tuple(cols[c][i] for c in jc)] = i
             return tbl.take(pa.array(sorted(keep.values())))
 
+        def create_table(full, tbl, jc):
+            it = catalog.create_table(full, schema=tbl.schema)
+            t2 = dedupe(tbl, jc) if jc else tbl
+            it.append(t2)
+            sys.stderr.write("target-iceberg: created %s, inserted %d rows\n" % (full, t2.num_rows))
+
         def flush(stream):
             recs = buffers[stream]
+            buffers[stream] = []
             if not recs:
                 return
-            tbl = pa.Table.from_pylist(recs)
-            full = ns + "." + stream
-            jc = keys.get(stream) or []
+            full = ns + "." + norm(stream)
             try:
-                it = catalog.load_table(full)
-                tbl = tbl.cast(it.schema().as_arrow(), safe=False)
-                if jc:
-                    tbl = dedupe(tbl, jc)
-                    r = it.upsert(tbl, join_cols=jc)
-                    sys.stderr.write("target-iceberg: upsert %d -> %s (updated=%d inserted=%d)\n" % (len(recs), full, r.rows_updated, r.rows_inserted))
-                else:
-                    it.append(tbl)
-                    sys.stderr.write("target-iceberg: append %d rows -> %s (no key)\n" % (len(recs), full))
-            except NoSuchTableError:
-                it = catalog.create_table(full, schema=tbl.schema)
-                if jc:
-                    tbl = dedupe(tbl, jc)
-                it.append(tbl)
-                sys.stderr.write("target-iceberg: created %s, inserted %d rows\n" % (full, tbl.num_rows))
-            buffers[stream] = []
+                tbl = from_records(recs)
+                tbl = cast_nulls(tbl)
+                jc = keys.get(stream) or []
+                try:
+                    it = catalog.load_table(full)
+                    try:
+                        casted = tbl.cast(it.schema().as_arrow(), safe=False)
+                    except (pa.lib.ArrowInvalid, pa.lib.ArrowTypeError,
+                            pa.lib.ArrowNotImplementedError):
+                        # Schema mismatch from a partial earlier run; drop and recreate
+                        sys.stderr.write("target-iceberg: schema mismatch for %s, recreating\n" % full)
+                        catalog.drop_table(full)
+                        create_table(full, tbl, jc)
+                        return
+                    if jc:
+                        casted = dedupe(casted, jc)
+                        r = it.upsert(casted, join_cols=jc)
+                        sys.stderr.write("target-iceberg: upsert %d -> %s (updated=%d inserted=%d)\n" % (len(recs), full, r.rows_updated, r.rows_inserted))
+                    else:
+                        it.append(casted)
+                        sys.stderr.write("target-iceberg: append %d rows -> %s (no key)\n" % (len(recs), full))
+                except NoSuchTableError:
+                    create_table(full, tbl, jc)
+            except Exception as e:
+                skipped.append(full)
+                sys.stderr.write("target-iceberg: SKIP %s - %s: %s\n" % (full, type(e).__name__, e))
 
         for line in sys.stdin:
             line = line.strip()
@@ -166,6 +306,9 @@ data:
                 sys.stdout.write(json.dumps(msg.get("value", {})) + "\n"); sys.stdout.flush()
         for s in list(buffers):
             flush(s)
+
+        if skipped:
+            sys.stderr.write("target-iceberg: SKIPPED TABLES (%d): %s\n" % (len(skipped), ", ".join(skipped)))
 
     if __name__ == "__main__":
         main()
@@ -215,6 +358,8 @@ spec:
           envFrom:
             - secretRef:
                 name: lakehouse-creds
+            - secretRef:
+                name: deephr-creds
           env:
             - { name: MELTANO_PROJECT_ROOT, value: /project }
             - { name: PIP_DISABLE_PIP_VERSION_CHECK, value: "1" }
@@ -271,4 +416,98 @@ subjects:
 roleRef:
   kind: Role
   name: superset-exec
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: meltano-exec
+  namespace: meltano
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: meltano-exec
+  namespace: meltano
+subjects:
+  - kind: ServiceAccount
+    name: meltano
+    namespace: meltano
+roleRef:
+  kind: Role
+  name: meltano-exec
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: meltano-ingest-deephr
+  namespace: meltano
+spec:
+  schedule: "0 1 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          serviceAccountName: meltano
+          restartPolicy: Never
+          containers:
+            - name: trigger
+              image: rancher/kubectl:v1.30.13
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -e
+                  POD=$(kubectl -n meltano get pod -l app=meltano \
+                    -o jsonpath='{.items[0].metadata.name}')
+                  [ -n "$POD" ] || { echo "ERROR: no meltano pod found"; exit 1; }
+                  echo "running deephr ingest in $POD"
+                  kubectl -n meltano exec "$POD" -- sh -lc \
+                    'cd /project && meltanox run tap-postgres target-iceberg-deephr'
+                  echo "deephr ingest complete; triggering OpenMetadata catalog"
+                  JOB="om-ingest-trino-deephr-$(date +%s)"
+                  kubectl -n openmetadata create job "$JOB" --from=cronjob/om-ingest-trino
+                  echo "triggered $JOB"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: meltano-om-trigger
+  namespace: openmetadata
+rules:
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: meltano-om-trigger
+  namespace: openmetadata
+subjects:
+  - kind: ServiceAccount
+    name: meltano
+    namespace: meltano
+roleRef:
+  kind: Role
+  name: meltano-om-trigger
   apiGroup: rbac.authorization.k8s.io
