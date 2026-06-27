@@ -21,6 +21,14 @@ metadata:
   name: dbt-seed
   namespace: dbt
 data:
+  generate_schema_name.sql: |
+    {% macro generate_schema_name(custom_schema_name, node) -%}
+        {%- if custom_schema_name is none -%}
+            {{ target.schema }}
+        {%- else -%}
+            {{ custom_schema_name | trim }}
+        {%- endif -%}
+    {%- endmacro %}
   dbt_project.yml: |
     name: 'deephealth'
     version: '1.0.0'
@@ -32,6 +40,8 @@ data:
     models:
       deephealth:
         +materialized: table
+        deephr:
+          +schema: deephr_marts
   profiles.yml: |
     deephealth:
       target: dev
@@ -58,6 +68,26 @@ data:
           - name: lineitem
           - name: nation
           - name: region
+      - name: deephr
+        database: iceberg
+        schema: deephr
+        tables:
+          - name: employees
+          - name: attendance
+          - name: salary_slips
+          - name: salary_slip_earnings
+          - name: payroll_periods
+          - name: payroll_cost_allocations
+          - name: job_applicants
+          - name: job_openings
+          - name: interviews
+          - name: applicant_ai_scores
+          - name: okr_objectives
+          - name: okr_key_results
+          - name: engagement_surveys
+          - name: engagement_responses
+          - name: training_events
+          - name: training_results
   stg_orders.sql: |
     -- Staging: orders from the declared tpch source (lineage roots at tpch.tiny.orders)
     select
@@ -174,6 +204,308 @@ data:
             spec=spec)
         created = batch.create_namespaced_job(ns, job)
         print("triggered %s/%s ->" % (ns, cj_name), created.metadata.name)
+  deephr__stg_employees.sql: |
+    select
+        id            as employee_id,
+        department,
+        position,
+        designation,
+        grade,
+        branch,
+        employment_type,
+        status,
+        date(from_iso8601_timestamp(hire_date))      as hire_date,
+        date(from_iso8601_timestamp(relieving_date)) as relieving_date,
+        cast(salary as double) as salary,
+        gender,
+        (relieving_date is null) as is_active,
+        date_diff('day', date(from_iso8601_timestamp(hire_date)), coalesce(date(from_iso8601_timestamp(relieving_date)), current_date)) as tenure_days
+    from {{ source('deephr', 'employees') }}
+  deephr__stg_attendance.sql: |
+    select
+        id            as attendance_id,
+        employee_id,
+        date(from_iso8601_timestamp(date)) as attendance_date,
+        status,
+        cast(worked_minutes as double)      as worked_minutes,
+        cast(late_minutes as double)        as late_minutes,
+        cast(ot_minutes as double)          as ot_minutes,
+        cast(undertime_minutes as double)   as undertime_minutes,
+        cast(early_leave_minutes as double) as early_leave_minutes,
+        (cast(late_minutes as double) > 0)  as is_late
+    from {{ source('deephr', 'attendance') }}
+  deephr__stg_salary_slips.sql: |
+    select
+        id            as salary_slip_id,
+        employee_id,
+        date(from_iso8601_timestamp(start_date)) as start_date,
+        date(from_iso8601_timestamp(end_date))   as end_date,
+        cast(total_earnings as double)   as total_earnings,
+        cast(total_deductions as double) as total_deductions,
+        cast(net_pay as double)          as net_pay,
+        status,
+        currency
+    from {{ source('deephr', 'salary_slips') }}
+  deephr__stg_salary_slip_earnings.sql: |
+    select
+        id            as earning_id,
+        salary_slip_id,
+        component_name,
+        cast(amount as double)     as amount,
+        cast(ytd_amount as double) as ytd_amount
+    from {{ source('deephr', 'salary_slip_earnings') }}
+  deephr__stg_job_applicants.sql: |
+    select
+        id            as applicant_id,
+        applicant_name,
+        job_opening_id,
+        source,
+        status,
+        cast(rating as double) as rating,
+        stage_id
+    from {{ source('deephr', 'job_applicants') }}
+  deephr__stg_interviews.sql: |
+    select
+        id            as interview_id,
+        job_applicant_id,
+        job_opening_id,
+        status,
+        date(from_iso8601_timestamp(scheduled_on)) as scheduled_on
+    from {{ source('deephr', 'interviews') }}
+  deephr__stg_okr_objectives.sql: |
+    select
+        id            as objective_id,
+        title,
+        level,
+        owner_employee_id,
+        department,
+        status,
+        cast(progress_pct as double)             as progress_pct,
+        date(from_iso8601_timestamp(start_date)) as start_date,
+        date(from_iso8601_timestamp(end_date))   as end_date
+    from {{ source('deephr', 'okr_objectives') }}
+  deephr__stg_okr_key_results.sql: |
+    select
+        id            as key_result_id,
+        objective_id,
+        title,
+        cast(progress_pct as double) as progress_pct,
+        status,
+        cast(weight_pct as double)   as weight_pct
+    from {{ source('deephr', 'okr_key_results') }}
+  deephr__stg_engagement_responses.sql: |
+    select
+        id            as response_id,
+        survey_id,
+        employee_id,
+        date(from_iso8601_timestamp(submitted_at)) as submitted_at,
+        cast(overall_sentiment as double) as overall_sentiment,
+        enps_bucket
+    from {{ source('deephr', 'engagement_responses') }}
+  deephr__stg_training_results.sql: |
+    select
+        id            as training_result_id,
+        training_event_id,
+        employee_id,
+        cast(hours as double)         as hours,
+        cast(pre_score as double)     as pre_score,
+        cast(post_score as double)    as post_score,
+        cast(passing_score as double) as passing_score,
+        passed
+    from {{ source('deephr', 'training_results') }}
+  deephr__mart_headcount_by_department.sql: |
+    select
+        department,
+        branch,
+        employment_type,
+        count(*) filter (where is_active)      as headcount,
+        count(*) filter (where not is_active)  as separations,
+        avg(salary) filter (where is_active)   as avg_salary,
+        avg(tenure_days) filter (where is_active) as avg_tenure_days
+    from {{ ref('stg_employees') }}
+    group by 1, 2, 3
+  deephr__mart_attendance_summary.sql: |
+    with a as (
+        select
+            employee_id,
+            date_trunc('month', attendance_date) as month,
+            status,
+            worked_minutes,
+            ot_minutes,
+            undertime_minutes,
+            is_late
+        from {{ ref('stg_attendance') }}
+    )
+    select
+        a.employee_id,
+        e.department,
+        a.month,
+        count(*)                                as records,
+        count(*) filter (where lower(a.status) = 'present') as days_present,
+        sum(a.worked_minutes)                   as total_worked_minutes,
+        sum(a.ot_minutes)                       as total_ot_minutes,
+        sum(a.undertime_minutes)                as total_undertime_minutes,
+        count(*) filter (where a.is_late)       as late_incidents
+    from a
+    left join {{ ref('stg_employees') }} e on e.employee_id = a.employee_id
+    group by 1, 2, 3
+  deephr__mart_payroll_cost_by_period.sql: |
+    with alloc as (
+        select
+            period_id,
+            cost_center,
+            count(distinct slip_id)        as slips,
+            sum(cast(amount as double))    as allocated_amount
+        from {{ source('deephr', 'payroll_cost_allocations') }}
+        group by 1, 2
+    ),
+    slip_rollup as (
+        -- per-period slip totals via the allocation's slip->period mapping; distinct so a slip
+        -- allocated across multiple cost centers is only counted once per period
+        select
+            pca.period_id,
+            sum(s.net_pay)          as net_pay,
+            sum(s.total_earnings)   as total_earnings,
+            sum(s.total_deductions) as total_deductions
+        from (select distinct period_id, slip_id from {{ source('deephr', 'payroll_cost_allocations') }}) pca
+        join {{ ref('stg_salary_slips') }} s on s.salary_slip_id = pca.slip_id
+        group by 1
+    )
+    select
+        p.id          as period_id,
+        p.name        as period_name,
+        date(from_iso8601_timestamp(p.start_date)) as start_date,
+        date(from_iso8601_timestamp(p.end_date))   as end_date,
+        p.status,
+        a.cost_center,
+        a.slips,
+        a.allocated_amount,
+        sr.net_pay,
+        sr.total_earnings,
+        sr.total_deductions
+    from {{ source('deephr', 'payroll_periods') }} p
+    join alloc a on a.period_id = p.id
+    left join slip_rollup sr on sr.period_id = p.id
+  deephr__mart_salary_component_breakdown.sql: |
+    select
+        component_name,
+        count(*)                       as line_items,
+        count(distinct salary_slip_id) as slips,
+        sum(amount)                    as total_amount,
+        avg(amount)                    as avg_amount
+    from {{ ref('stg_salary_slip_earnings') }}
+    group by 1
+  deephr__mart_recruiting_funnel.sql: |
+    with apps as (
+        select job_opening_id,
+               count(*)                                              as applicants,
+               count(*) filter (where lower(status) like '%hire%')   as hired,
+               count(*) filter (where lower(status) like '%interview%') as in_interview,
+               avg(rating)                                           as avg_rating
+        from {{ ref('stg_job_applicants') }}
+        group by 1
+    ),
+    iv as (
+        select job_opening_id, count(*) as interviews
+        from {{ ref('stg_interviews') }}
+        group by 1
+    ),
+    ai as (
+        select job_opening_id, avg(cast(weighted_score as double)) as avg_weighted_score
+        from {{ source('deephr', 'applicant_ai_scores') }}
+        group by 1
+    )
+    select
+        o.id          as job_opening_id,
+        o.job_title,
+        o.department,
+        o.status,
+        o.planned_vacancies,
+        coalesce(apps.applicants, 0)    as applicants,
+        coalesce(apps.in_interview, 0)  as in_interview,
+        coalesce(apps.hired, 0)         as hired,
+        apps.avg_rating,
+        coalesce(iv.interviews, 0)      as interviews,
+        ai.avg_weighted_score
+    from {{ source('deephr', 'job_openings') }} o
+    left join apps on apps.job_opening_id = o.id
+    left join iv   on iv.job_opening_id = o.id
+    left join ai   on ai.job_opening_id = o.id
+  deephr__mart_applicant_scorecard.sql: |
+    select
+        a.applicant_id,
+        a.applicant_name,
+        a.job_opening_id,
+        a.status,
+        a.rating,
+        cast(s.weighted_score as double)         as weighted_score,
+        cast(s.skill_match_score as double)      as skill_match_score,
+        cast(s.experience_match_score as double) as experience_match_score,
+        cast(s.education_match_score as double)  as education_match_score,
+        s.must_have_met,
+        s.must_have_total
+    from {{ ref('stg_job_applicants') }} a
+    left join {{ source('deephr', 'applicant_ai_scores') }} s on s.applicant_id = a.applicant_id
+  deephr__mart_okr_progress.sql: |
+    with kr as (
+        select objective_id,
+               count(*)            as key_results,
+               avg(progress_pct)   as avg_kr_progress,
+               sum(progress_pct * weight_pct) / nullif(sum(weight_pct), 0) as weighted_kr_progress
+        from {{ ref('stg_okr_key_results') }}
+        group by 1
+    )
+    select
+        o.objective_id,
+        o.title,
+        o.level,
+        o.owner_employee_id,
+        o.department,
+        o.status,
+        o.progress_pct,
+        coalesce(kr.key_results, 0) as key_results,
+        kr.avg_kr_progress,
+        kr.weighted_kr_progress
+    from {{ ref('stg_okr_objectives') }} o
+    left join kr on kr.objective_id = o.objective_id
+  deephr__mart_engagement_summary.sql: |
+    select
+        s.id    as survey_id,
+        s.title,
+        s.type,
+        s.status,
+        count(r.response_id)                                   as responses,
+        avg(r.overall_sentiment)                              as avg_sentiment,
+        count(*) filter (where lower(r.enps_bucket) = 'promoter')  as promoters,
+        count(*) filter (where lower(r.enps_bucket) = 'passive')   as passives,
+        count(*) filter (where lower(r.enps_bucket) = 'detractor') as detractors
+    from {{ source('deephr', 'engagement_surveys') }} s
+    left join {{ ref('stg_engagement_responses') }} r on r.survey_id = s.id
+    group by 1, 2, 3, 4
+  deephr__mart_training_outcomes.sql: |
+    with res as (
+        select training_event_id,
+               count(*)                    as attendees,
+               avg(pre_score)              as avg_pre_score,
+               avg(post_score)             as avg_post_score,
+               count(*) filter (where passed) as passed_count
+        from {{ ref('stg_training_results') }}
+        group by 1
+    )
+    select
+        e.id          as training_event_id,
+        e.event_name,
+        e.event_type,
+        e.status,
+        coalesce(res.attendees, 0)  as attendees,
+        res.avg_pre_score,
+        res.avg_post_score,
+        case when res.attendees > 0
+             then cast(res.passed_count as double) / res.attendees
+             else null end          as pass_rate,
+        cast(res.attendees as double) * cast(e.cost_per_seat as double) as total_cost
+    from {{ source('deephr', 'training_events') }} e
+    left join res on res.training_event_id = e.id
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -204,6 +536,27 @@ spec:
             - |
               set -e
               mkdir -p /project/models
+              mkdir -p /project/macros /project/models/deephr
+              cp /seed/generate_schema_name.sql /project/macros/generate_schema_name.sql
+              cp /seed/deephr__stg_employees.sql /project/models/deephr/stg_employees.sql
+              cp /seed/deephr__stg_attendance.sql /project/models/deephr/stg_attendance.sql
+              cp /seed/deephr__stg_salary_slips.sql /project/models/deephr/stg_salary_slips.sql
+              cp /seed/deephr__stg_salary_slip_earnings.sql /project/models/deephr/stg_salary_slip_earnings.sql
+              cp /seed/deephr__stg_job_applicants.sql /project/models/deephr/stg_job_applicants.sql
+              cp /seed/deephr__stg_interviews.sql /project/models/deephr/stg_interviews.sql
+              cp /seed/deephr__stg_okr_objectives.sql /project/models/deephr/stg_okr_objectives.sql
+              cp /seed/deephr__stg_okr_key_results.sql /project/models/deephr/stg_okr_key_results.sql
+              cp /seed/deephr__stg_engagement_responses.sql /project/models/deephr/stg_engagement_responses.sql
+              cp /seed/deephr__stg_training_results.sql /project/models/deephr/stg_training_results.sql
+              cp /seed/deephr__mart_headcount_by_department.sql /project/models/deephr/mart_headcount_by_department.sql
+              cp /seed/deephr__mart_attendance_summary.sql /project/models/deephr/mart_attendance_summary.sql
+              cp /seed/deephr__mart_payroll_cost_by_period.sql /project/models/deephr/mart_payroll_cost_by_period.sql
+              cp /seed/deephr__mart_salary_component_breakdown.sql /project/models/deephr/mart_salary_component_breakdown.sql
+              cp /seed/deephr__mart_recruiting_funnel.sql /project/models/deephr/mart_recruiting_funnel.sql
+              cp /seed/deephr__mart_applicant_scorecard.sql /project/models/deephr/mart_applicant_scorecard.sql
+              cp /seed/deephr__mart_okr_progress.sql /project/models/deephr/mart_okr_progress.sql
+              cp /seed/deephr__mart_engagement_summary.sql /project/models/deephr/mart_engagement_summary.sql
+              cp /seed/deephr__mart_training_outcomes.sql /project/models/deephr/mart_training_outcomes.sql
               cp /seed/dbt_project.yml /project/dbt_project.yml
               cp /seed/profiles.yml    /project/profiles.yml
               cp /seed/sources.yml     /project/models/sources.yml
