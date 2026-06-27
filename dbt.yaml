@@ -329,6 +329,7 @@ data:
         select
             employee_id,
             date_trunc('month', attendance_date) as month,
+            status,
             worked_minutes,
             ot_minutes,
             undertime_minutes,
@@ -340,6 +341,7 @@ data:
         e.department,
         a.month,
         count(*)                                as records,
+        count(*) filter (where lower(a.status) = 'present') as days_present,
         sum(a.worked_minutes)                   as total_worked_minutes,
         sum(a.ot_minutes)                       as total_ot_minutes,
         sum(a.undertime_minutes)                as total_undertime_minutes,
@@ -348,18 +350,42 @@ data:
     left join {{ ref('stg_employees') }} e on e.employee_id = a.employee_id
     group by 1, 2, 3
   deephr__mart_payroll_cost_by_period.sql: |
+    with alloc as (
+        select
+            period_id,
+            cost_center,
+            count(distinct slip_id)        as slips,
+            sum(cast(amount as double))    as allocated_amount
+        from {{ source('deephr', 'payroll_cost_allocations') }}
+        group by 1, 2
+    ),
+    slip_rollup as (
+        -- per-period slip totals via the allocation's slip->period mapping; distinct so a slip
+        -- allocated across multiple cost centers is only counted once per period
+        select
+            pca.period_id,
+            sum(s.net_pay)          as net_pay,
+            sum(s.total_earnings)   as total_earnings,
+            sum(s.total_deductions) as total_deductions
+        from (select distinct period_id, slip_id from {{ source('deephr', 'payroll_cost_allocations') }}) pca
+        join {{ ref('stg_salary_slips') }} s on s.salary_slip_id = pca.slip_id
+        group by 1
+    )
     select
         p.id          as period_id,
         p.name        as period_name,
         date(from_iso8601_timestamp(p.start_date)) as start_date,
         date(from_iso8601_timestamp(p.end_date))   as end_date,
         p.status,
-        pca.cost_center,
-        count(distinct pca.slip_id)        as slips,
-        sum(cast(pca.amount as double))    as allocated_amount
-    from {{ source('deephr', 'payroll_cost_allocations') }} pca
-    join {{ source('deephr', 'payroll_periods') }} p on p.id = pca.period_id
-    group by 1, 2, 3, 4, 5, 6
+        a.cost_center,
+        a.slips,
+        a.allocated_amount,
+        sr.net_pay,
+        sr.total_earnings,
+        sr.total_deductions
+    from {{ source('deephr', 'payroll_periods') }} p
+    join alloc a on a.period_id = p.id
+    left join slip_rollup sr on sr.period_id = p.id
   deephr__mart_salary_component_breakdown.sql: |
     select
         component_name,
