@@ -369,6 +369,57 @@ data:
         avg(amount)                    as avg_amount
     from {{ ref('stg_salary_slip_earnings') }}
     group by 1
+  deephr__mart_recruiting_funnel.sql: |
+    with apps as (
+        select job_opening_id,
+               count(*)                                              as applicants,
+               count(*) filter (where lower(status) like '%hire%')   as hired,
+               count(*) filter (where lower(status) like '%interview%') as in_interview,
+               avg(rating)                                           as avg_rating
+        from {{ ref('stg_job_applicants') }}
+        group by 1
+    ),
+    iv as (
+        select job_opening_id, count(*) as interviews
+        from {{ ref('stg_interviews') }}
+        group by 1
+    ),
+    ai as (
+        select job_opening_id, avg(cast(weighted_score as double)) as avg_weighted_score
+        from {{ source('deephr', 'applicant_ai_scores') }}
+        group by 1
+    )
+    select
+        o.id          as job_opening_id,
+        o.job_title,
+        o.department,
+        o.status,
+        o.planned_vacancies,
+        coalesce(apps.applicants, 0)    as applicants,
+        coalesce(apps.in_interview, 0)  as in_interview,
+        coalesce(apps.hired, 0)         as hired,
+        apps.avg_rating,
+        coalesce(iv.interviews, 0)      as interviews,
+        ai.avg_weighted_score
+    from {{ source('deephr', 'job_openings') }} o
+    left join apps on apps.job_opening_id = o.id
+    left join iv   on iv.job_opening_id = o.id
+    left join ai   on ai.job_opening_id = o.id
+  deephr__mart_applicant_scorecard.sql: |
+    select
+        a.applicant_id,
+        a.applicant_name,
+        a.job_opening_id,
+        a.status,
+        a.rating,
+        cast(s.weighted_score as double)         as weighted_score,
+        cast(s.skill_match_score as double)      as skill_match_score,
+        cast(s.experience_match_score as double) as experience_match_score,
+        cast(s.education_match_score as double)  as education_match_score,
+        s.must_have_met,
+        s.must_have_total
+    from {{ ref('stg_job_applicants') }} a
+    left join {{ source('deephr', 'applicant_ai_scores') }} s on s.applicant_id = a.applicant_id
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -415,6 +466,8 @@ spec:
               cp /seed/deephr__mart_attendance_summary.sql /project/models/deephr/mart_attendance_summary.sql
               cp /seed/deephr__mart_payroll_cost_by_period.sql /project/models/deephr/mart_payroll_cost_by_period.sql
               cp /seed/deephr__mart_salary_component_breakdown.sql /project/models/deephr/mart_salary_component_breakdown.sql
+              cp /seed/deephr__mart_recruiting_funnel.sql /project/models/deephr/mart_recruiting_funnel.sql
+              cp /seed/deephr__mart_applicant_scorecard.sql /project/models/deephr/mart_applicant_scorecard.sql
               cp /seed/dbt_project.yml /project/dbt_project.yml
               cp /seed/profiles.yml    /project/profiles.yml
               cp /seed/sources.yml     /project/models/sources.yml
