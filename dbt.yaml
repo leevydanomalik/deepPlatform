@@ -347,6 +347,28 @@ data:
     from a
     left join {{ ref('stg_employees') }} e on e.employee_id = a.employee_id
     group by 1, 2, 3
+  deephr__mart_payroll_cost_by_period.sql: |
+    select
+        p.id          as period_id,
+        p.name        as period_name,
+        date(from_iso8601_timestamp(p.start_date)) as start_date,
+        date(from_iso8601_timestamp(p.end_date))   as end_date,
+        p.status,
+        pca.cost_center,
+        count(distinct pca.slip_id)        as slips,
+        sum(cast(pca.amount as double))    as allocated_amount
+    from {{ source('deephr', 'payroll_cost_allocations') }} pca
+    join {{ source('deephr', 'payroll_periods') }} p on p.id = pca.period_id
+    group by 1, 2, 3, 4, 5, 6
+  deephr__mart_salary_component_breakdown.sql: |
+    select
+        component_name,
+        count(*)                       as line_items,
+        count(distinct salary_slip_id) as slips,
+        sum(amount)                    as total_amount,
+        avg(amount)                    as avg_amount
+    from {{ ref('stg_salary_slip_earnings') }}
+    group by 1
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -391,6 +413,8 @@ spec:
               cp /seed/deephr__stg_training_results.sql /project/models/deephr/stg_training_results.sql
               cp /seed/deephr__mart_headcount_by_department.sql /project/models/deephr/mart_headcount_by_department.sql
               cp /seed/deephr__mart_attendance_summary.sql /project/models/deephr/mart_attendance_summary.sql
+              cp /seed/deephr__mart_payroll_cost_by_period.sql /project/models/deephr/mart_payroll_cost_by_period.sql
+              cp /seed/deephr__mart_salary_component_breakdown.sql /project/models/deephr/mart_salary_component_breakdown.sql
               cp /seed/dbt_project.yml /project/dbt_project.yml
               cp /seed/profiles.yml    /project/profiles.yml
               cp /seed/sources.yml     /project/models/sources.yml
