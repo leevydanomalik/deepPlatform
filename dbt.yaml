@@ -313,6 +313,40 @@ data:
         cast(passing_score as double) as passing_score,
         passed
     from {{ source('deephr', 'training_results') }}
+  deephr__mart_headcount_by_department.sql: |
+    select
+        department,
+        branch,
+        employment_type,
+        count(*) filter (where is_active)      as headcount,
+        count(*) filter (where not is_active)  as separations,
+        avg(salary) filter (where is_active)   as avg_salary,
+        avg(tenure_days) filter (where is_active) as avg_tenure_days
+    from {{ ref('stg_employees') }}
+    group by 1, 2, 3
+  deephr__mart_attendance_summary.sql: |
+    with a as (
+        select
+            employee_id,
+            date_trunc('month', attendance_date) as month,
+            worked_minutes,
+            ot_minutes,
+            undertime_minutes,
+            is_late
+        from {{ ref('stg_attendance') }}
+    )
+    select
+        a.employee_id,
+        e.department,
+        a.month,
+        count(*)                                as records,
+        sum(a.worked_minutes)                   as total_worked_minutes,
+        sum(a.ot_minutes)                       as total_ot_minutes,
+        sum(a.undertime_minutes)                as total_undertime_minutes,
+        count(*) filter (where a.is_late)       as late_incidents
+    from a
+    left join {{ ref('stg_employees') }} e on e.employee_id = a.employee_id
+    group by 1, 2, 3
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -355,6 +389,8 @@ spec:
               cp /seed/deephr__stg_okr_key_results.sql /project/models/deephr/stg_okr_key_results.sql
               cp /seed/deephr__stg_engagement_responses.sql /project/models/deephr/stg_engagement_responses.sql
               cp /seed/deephr__stg_training_results.sql /project/models/deephr/stg_training_results.sql
+              cp /seed/deephr__mart_headcount_by_department.sql /project/models/deephr/mart_headcount_by_department.sql
+              cp /seed/deephr__mart_attendance_summary.sql /project/models/deephr/mart_attendance_summary.sql
               cp /seed/dbt_project.yml /project/dbt_project.yml
               cp /seed/profiles.yml    /project/profiles.yml
               cp /seed/sources.yml     /project/models/sources.yml
